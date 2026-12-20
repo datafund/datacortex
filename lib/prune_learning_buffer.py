@@ -34,7 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from spaces import discover_spaces  # noqa: E402
 
 # Base directory — script lives in .datacore/lib/, root is two levels up
-ROOT = Path(__file__).resolve().parent.parent.parent
+ROOT = next((p for p in Path(__file__).resolve().parents if (p / ".datacore" / "lib").is_dir()), Path(__file__).resolve().parents[2])
 
 # Default engrams file
 ENGRAMS_FILE = Path.home() / ".plur" / "engrams.yaml"
