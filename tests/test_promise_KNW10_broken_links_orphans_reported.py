@@ -9,12 +9,15 @@ Seeded failure: a [[link]] to a note that does not exist is not reported (the li
 has no broken-link check); an orphan zettel is not reported; or the lint exists but
 no scheduled job ever runs it (knowledge_lint.py has no entry point and no job).
 """
+import os
 import sys
 from pathlib import Path
 
 import yaml
 
-LIB = Path(__file__).resolve().parents[1]
+ROOT = Path(os.environ.get("DATACORE_ROOT") or Path(__file__).resolve().parents[4])
+CORE_LIB = ROOT / ".datacore" / "lib"
+LIB = Path(__file__).resolve().parents[1] / "lib"
 sys.path.insert(0, str(LIB))
 
 import knowledge_lint as K  # noqa: E402
@@ -45,7 +48,7 @@ def test_broken_links_are_found(tmp_path):
 
 
 def test_a_declared_job_runs_the_knowledge_check_and_alerts():
-    jobs = (yaml.safe_load((LIB / "jobs" / "manifest.yaml").read_text(encoding="utf-8")) or {}).get("jobs") or []
+    jobs = (yaml.safe_load((CORE_LIB / "jobs" / "manifest.yaml").read_text(encoding="utf-8")) or {}).get("jobs") or []
     runs = [j for j in jobs if isinstance(j, dict)
             and any(k in str(j.get("cmd", "")) for k in ("knowledge_lint", "datacortex", "orphan"))]
     assert runs, ("no job in lib/jobs/manifest.yaml runs the knowledge lint (or datacortex orphan "

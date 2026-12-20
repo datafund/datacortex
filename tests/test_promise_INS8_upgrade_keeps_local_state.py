@@ -32,7 +32,7 @@ import _fresh_install as F  # noqa: E402
 UPGRADE = [
     "git pull origin main",
     "python .datacore/lib/context_merge.py rebuild --path .",
-    "python .datacore/lib/zettel_db.py init-all",
+    "python .datacore/modules/datacortex/lib/zettel_db.py init-all",
 ]
 LOCAL = {
     "install.yaml": "meta:\n  name: fixture team\n  root: ~/Data\n",
@@ -60,6 +60,10 @@ def upgraded(tmp_path_factory):
     data, home = tmp / "Data", tmp / "home"
     subprocess.run(F.GIT + ["clone", "-q", str(upstream.data), str(data)], check=True, timeout=120)
     home.mkdir()
+    (data / ".datacore" / "modules").mkdir(parents=True, exist_ok=True)
+    (data / ".datacore" / "modules" / "datacortex").symlink_to(
+        Path(__file__).resolve().parents[1], target_is_directory=True
+    )
     inst = F.Install(data, home, F.scrubbed_env(data, home))
     for step, cmd in F.GUIDE_STEPS:
         inst.run(cmd)

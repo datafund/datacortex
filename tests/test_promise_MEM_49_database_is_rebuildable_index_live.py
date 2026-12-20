@@ -21,10 +21,13 @@ def _knowledge_fixture(tmp_path):
     return i, s
 
 
+MOD_LIB = Path(__file__).resolve().parents[1] / "lib"
+
+
 def _index(i):
-    i.process([sys.executable, LIB / "zettel_db.py", "init", "--space", "personal"])
+    i.process([sys.executable, MOD_LIB / "zettel_db.py", "init", "--space", "personal"])
     i.process(
-        [sys.executable, LIB / "zettel_processor.py", "--scan", "--space", "personal"]
+        [sys.executable, MOD_LIB / "zettel_processor.py", "--scan", "--space", "personal"]
     )
 
 
