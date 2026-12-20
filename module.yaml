@@ -66,3 +66,8 @@ recall:
     - module:datacortex
   tags:
     - datacortex
+
+# DIP-0047 — read-only vendor asset fetch (pinned sha256)
+exempt:
+  - fn: "lib/plur_brand_pdf.py:ensure_pagedjs"
+    reason: read-only download of pinned-sha256 Paged.js 0.4.3 bundle from unpkg CDN

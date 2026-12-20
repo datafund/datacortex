@@ -46,7 +46,10 @@ import sys
 import tempfile
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+ROOT = next(
+    (p for p in Path(__file__).resolve().parents if (p / ".datacore" / "lib").is_dir()),
+    Path(__file__).resolve().parents[2],
+)
 sys.path.insert(0, str(ROOT / ".datacore/lib"))
 from spaces import space_for  # noqa: E402
 
