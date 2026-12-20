@@ -71,3 +71,11 @@ recall:
 exempt:
   - fn: "lib/plur_brand_pdf.py:ensure_pagedjs"
     reason: read-only download of pinned-sha256 Paged.js 0.4.3 bundle from unpkg CDN
+
+# MOD-3: the scheduled jobs this module owns. Their full entries (machine, schedule,
+# cmd, artifact) live in .datacore/lib/jobs/manifest.yaml, which the installer and
+# verifier read; `module_remove.py datacortex` takes these out of it with the module.
+schedules:
+  - name: box-knowledge-lint
+  - name: mac-recall-extract
+  - name: mac-morning-journal
