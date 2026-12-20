@@ -34,9 +34,9 @@ from pathlib import Path
 
 import pytest
 
-LIB = Path(__file__).resolve().parents[1]
+LIB = Path(__file__).resolve().parents[1] / "lib"
 WRAPPER = LIB / "hooks" / "plur_inject_wrapper.py"
-ROOT = LIB.parents[1]
+ROOT = Path(os.environ.get("DATACORE_ROOT") or Path(__file__).resolve().parents[4])
 
 MEMORIES = [
     ("Meridian trades settle in USDC on Solana", "global"),
