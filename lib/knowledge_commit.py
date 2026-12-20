@@ -121,10 +121,13 @@ def _push_commit(repo: Path, branch: str, sha: str) -> None:
 
 def _refuse_ledger_fork(repo: Path, branch: str, sha: str, refs) -> None:
     """Raise GitError, naming the recovery, if pushing `sha` forks a ledger log."""
-    from git_relay import publication_forks
+    from datacore.runtime import load_optional_module
+    relay = load_optional_module("git_relay", owner_module="dev")
+    if relay is None:
+        raise GitError("Ledger publication checks require the dev module")
     found = []
     for ref in dict.fromkeys(refs):
-        found = publication_forks(repo, sha, ref)
+        found = relay.publication_forks(repo, sha, ref)
         if found:
             break
     if found:
