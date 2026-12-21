@@ -152,7 +152,7 @@ def test_installer_migrates_existing_observer_without_adding_global_observers(co
     result, _, upgraded = module.merge_hooks(settings, required)
     original_entry = result['hooks']['PreToolUse'][0]
     actual = shlex.split(original_entry['hooks'][0]['command'])
-    assert actual[:2] == ['python3','/synthetic/install with spaces/.datacore/lib/hooks/plur_observe.py']
+    assert actual[:2] == ['python3','/synthetic/install with spaces/.datacore/modules/datacortex/lib/hooks/plur_observe.py']
     assert actual[2:2+len(args)] == args
     assert neighbor in original_entry['hooks'] and upgraded
     clean, _, _ = module.merge_hooks({}, required)
@@ -165,5 +165,5 @@ def test_installer_fallback_selects_its_repository_not_datacore_subdirectory(tmp
     module = importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
     monkeypatch.setenv('HOME', str(tmp_path))
     monkeypatch.setattr(sys, 'argv', ['configure-hooks.py'])
-    assert Path(module.detect_datacore_root()) == LIB.parents[1]
+    assert Path(module.detect_datacore_root()) == LIB.parents[3]
     assert module._observation_replacement(None, module.build_required_hooks('/fixture')) is None
