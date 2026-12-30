@@ -43,26 +43,33 @@ if [ -z "${DATACORE_SWEEP_CAFFEINATED:-}" ] && command -v caffeinate >/dev/null 
   exec caffeinate -i -s "$0" "$@"
 fi
 
-source "$(dirname -- "${BASH_SOURCE[0]}")/runtime_shell.sh" || exit 2
+# v3.0 (#579) scattered this job across module repos: this script and
+# session_learning_sweep.py live here (datacortex), session_archive.py moved to
+# gtd/lib, runtime_shell.sh to dev/lib. Anchor on DATACORE_ROOT; the old
+# relative references ($LIB/...) pointed at files that no longer sit beside
+# this script.
+SCRIPT_DIR="$(dirname -- "${BASH_SOURCE[0]}")"
+DC_ROOT="${DATACORE_ROOT:-$HOME/Data}"
+source "$DC_ROOT/.datacore/modules/dev/lib/runtime_shell.sh" || exit 2
 datacore_runtime_init || exit $?
 
 echo "=== $(date '+%F %T') session learning daily ==="
 echo "python: $PY"
 
-"$PY" "$LIB/session_archive.py" --backfill 2 --status pending > "$STATE/session-archive.log" 2>&1
+"$PY" "$DC_ROOT/.datacore/modules/gtd/lib/session_archive.py" --backfill 2 --status pending > "$STATE/session-archive.log" 2>&1
 archive_rc=$?
 echo "archive rc=$archive_rc"
 tail -1 "$STATE/session-archive.log"
 [ "$archive_rc" -eq 0 ] || exit "$archive_rc"
 
-"$PY" "$LIB/session_learning_sweep.py" --backlog
+"$PY" "$SCRIPT_DIR/session_learning_sweep.py" --backlog
 sweep_rc=$?
 echo "sweep rc=$sweep_rc"
 
 # Report the queue after the run. A sweep that reports success while the queue
 # grows is the failure mode worth catching — same reason ledger_ingest_org
 # reports drift rather than silently importing it.
-"$PY" "$LIB/session_learning_sweep.py" --status | tail -3
+"$PY" "$SCRIPT_DIR/session_learning_sweep.py" --status | tail -3
 status_rc=$?
 
 [ "$sweep_rc" -eq 0 ] || exit "$sweep_rc"
