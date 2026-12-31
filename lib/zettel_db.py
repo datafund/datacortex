@@ -1101,6 +1101,7 @@ if __name__ == "__main__":
     parser.add_argument('query', nargs='?', help='Search query (for search command)')
     parser.add_argument('--space', '-s', choices=list(SPACES.keys()), help='Space to operate on (omit for root)')
     parser.add_argument('--type', '-t', help='Filter by file type (zettel, page, journal, etc.)')
+    parser.add_argument('--json', action='store_true', dest='as_json', help='Output stats as JSON')
 
     args = parser.parse_args()
 
@@ -1112,6 +1113,9 @@ if __name__ == "__main__":
 
     elif args.command == "stats":
         stats = get_stats(args.space, args.type)
+        if args.as_json:
+            print(json.dumps(stats, indent=2))
+            exit(0)
         space_label = args.space if args.space else "root (all spaces)"
         print(f"\n=== Knowledge Database Stats ({space_label}) ===")
         print(f"Total files: {stats['total_files']}")
