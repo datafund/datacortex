@@ -316,7 +316,9 @@ def init_database(space=None):
         )
     """)
     cursor.execute("CREATE INDEX IF NOT EXISTS idx_terms_term ON terms(term)")
-    cursor.execute("CREATE INDEX IF NOT EXISTS idx_terms_file ON terms(file_id)")
+    # idx_terms_unique(file_id, term) already covers file_id lookups as its
+    # leading column; drop the redundant single-column idx_terms_file if present.
+    cursor.execute("DROP INDEX IF EXISTS idx_terms_file")
     _ensure_unique_terms_index(cursor)
 
     # Links/References between files (many-to-many - every reference is a row)
