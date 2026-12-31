@@ -62,51 +62,124 @@ def parse_frontmatter(content):
     return frontmatter, body
 
 
-def extract_references(content):
-    """Extract all page references from content (Roam-style).
+VALID_LINK_TYPES = frozenset({
+    'related', 'extends', 'implements', 'supersedes', 'requires', 'conflicts_with'
+})
+
+_TYPED_LINE_RE = re.compile(
+    r'^\s*(?:[-*>]\s+)?(related|extends|implements|supersedes|requires|conflicts_with):{1,2}\s+(\[\[.*)$',
+    re.IGNORECASE,
+)
+_LINK_SEP_RE = re.compile(r'[-_\s]+')
+
+
+def _clean_wiki_target(raw: str) -> str:
+    """Clean a raw wiki-link target (strip |alias and table-escaped trailing backslash)."""
+    if '|' in raw:
+        raw = raw.split('|', 1)[0]
+    return raw.strip().rstrip('\\').strip()
+
+
+def _normalize_link_key(text: str) -> str:
+    """Normalize a title or stem for case/separator-insensitive link resolution."""
+    return _LINK_SEP_RE.sub('-', text.strip().lower()).strip('-')
+
+
+def _extract_frontmatter_typed_links(frontmatter) -> list[dict]:
+    """Extract typed edge links declared in YAML frontmatter relation keys."""
+    if not isinstance(frontmatter, dict):
+        return []
+    results = []
+    for key, val in frontmatter.items():
+        if not isinstance(key, str):
+            continue
+        ltype = key.strip().lower()
+        if ltype not in VALID_LINK_TYPES:
+            continue
+        items = val if isinstance(val, list) else [val]
+        for item in items:
+            if not isinstance(item, str):
+                continue
+            raw = item.strip()
+            m = re.match(r'^\[\[([^\]]+)\]\]$', raw)
+            target = _clean_wiki_target(m.group(1) if m else raw)
+            if target:
+                results.append({
+                    'target': target,
+                    'syntax': 'wiki-link' if m else 'frontmatter',
+                    'link_type': ltype,
+                })
+    return results
+
+
+def extract_references(content, frontmatter=None):
+    """Extract all page references from content (Roam-style) with optional link_type.
 
     Extracts:
-    - [[Page Reference]] - standard wiki links
+    - Frontmatter relation keys (extends, implements, supersedes, requires,
+      conflicts_with, related)
+    - Inline typed wikilink lines: ``extends: [[Target]]`` or ``extends:: [[Target]]``
+    - [[Page Reference]] - standard wiki links (default link_type='related')
     - #[[Multi Word Tag]] - hashtag with brackets
     - #tag - simple hashtag (single word)
 
-    All three are equivalent - they create/reference pages.
-    Returns list of dicts with 'target' and 'syntax' keys.
+    Returns list of dicts with 'target', 'syntax', and 'link_type' keys.
     """
     references = []
-    seen = set()  # Deduplicate
-    hashtag_bracket_targets = set()  # Track #[[...]] to distinguish from [[...]]
+    seen = {}  # target.lower() -> index in references
+
+    def _record(target: str, syntax: str, link_type: str = 'related'):
+        ltype = link_type if link_type in VALID_LINK_TYPES else 'related'
+        key = target.lower()
+        if key not in seen:
+            seen[key] = len(references)
+            references.append({'target': target, 'syntax': syntax, 'link_type': ltype})
+        elif references[seen[key]]['link_type'] == 'related' and ltype != 'related':
+            # Upgrade unannotated mention when an explicit relation type is declared
+            references[seen[key]]['link_type'] = ltype
+
+    # 0. Frontmatter typed relation keys (explicit types take precedence)
+    for ref in _extract_frontmatter_typed_links(frontmatter):
+        _record(ref['target'], ref['syntax'], ref['link_type'])
+
+    # 0b. Inline typed wikilink lines (outside fenced code blocks)
+    in_fence = False
+    for line in content.splitlines():
+        stripped = line.lstrip()
+        if stripped.startswith('```') or stripped.startswith('~~~'):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        m = _TYPED_LINE_RE.match(line)
+        if m:
+            ltype = m.group(1).lower()
+            rest = m.group(2)
+            for match in re.findall(r'(?<!#)\[\[([^\]]+)\]\]', rest):
+                target = _clean_wiki_target(match)
+                if target:
+                    _record(target, 'wiki-link', ltype)
 
     # 1. #[[Multi Word Tag]] - hashtag with brackets (check first!)
     hashtag_bracket_pattern = r'#\[\[([^\]]+)\]\]'
     for match in re.findall(hashtag_bracket_pattern, content):
         target = match.strip()
         if target:
-            hashtag_bracket_targets.add(target.lower())
-            if target.lower() not in seen:
-                references.append({'target': target, 'syntax': 'hashtag-bracket'})
-                seen.add(target.lower())
+            _record(target, 'hashtag-bracket', 'related')
 
     # 2. [[Page Reference]] - standard wiki links (skip if already captured as #[[...]])
     wiki_pattern = r'(?<!#)\[\[([^\]]+)\]\]'
     for match in re.findall(wiki_pattern, content):
-        # Handle alias syntax [[target|display]]
-        if '|' in match:
-            target = match.split('|')[0].strip()
-        else:
-            target = match.strip()
-
-        if target and target.lower() not in seen:
-            references.append({'target': target, 'syntax': 'wiki-link'})
-            seen.add(target.lower())
+        target = _clean_wiki_target(match)
+        if target:
+            _record(target, 'wiki-link', 'related')
 
     # 3. #tag - simple hashtag (word characters, hyphens allowed)
     simple_hashtag_pattern = r'(?<!\[)#([a-zA-Z][a-zA-Z0-9_-]*)'
     for match in re.findall(simple_hashtag_pattern, content):
         target = match.strip()
-        if target and target.lower() not in seen:
-            references.append({'target': target, 'syntax': 'hashtag'})
-            seen.add(target.lower())
+        if target:
+            _record(target, 'hashtag', 'related')
 
     return references
 
@@ -291,8 +364,8 @@ def process_file(path, space=None, dry_run=False):
     file_type = detect_file_type(path)
     title = frontmatter.get('title', path.stem.replace('-', ' ').replace('_', ' '))
 
-    # Extract all page references (Roam-style: [[link]], #tag, #[[tag]])
-    references = extract_references(content)
+    # Extract all page references (Roam-style: [[link]], #tag, #[[tag]], plus typed edges)
+    references = extract_references(content, frontmatter=frontmatter)
     terms = extract_terms(body)
     entities = detect_entities(body)
     tags = extract_tags(frontmatter)
@@ -393,11 +466,15 @@ def save_to_database(file_data, space=None):
 
     # Save references (Roam-style: [[link]], #tag, #[[tag]] are all page refs)
     cursor.execute("DELETE FROM links WHERE source_id = ?", (file_data['id'],))
+    now_iso = datetime.now().isoformat()
     for ref in file_data.get('references', []):
+        ltype = ref.get('link_type', 'related')
+        if ltype not in VALID_LINK_TYPES:
+            ltype = 'related'
         cursor.execute("""
-            INSERT INTO links (source_id, target_id, target_title, link_type, syntax, resolved, created_at)
-            VALUES (?, NULL, ?, 'related', ?, 0, ?)
-        """, (file_data['id'], ref['target'], ref['syntax'], datetime.now().isoformat()))
+            INSERT OR IGNORE INTO links (source_id, target_id, target_title, link_type, syntax, resolved, created_at)
+            VALUES (?, NULL, ?, ?, ?, 0, ?)
+        """, (file_data['id'], ref['target'], ltype, ref['syntax'], now_iso))
 
     # Save tags
     cursor.execute("DELETE FROM tags WHERE file_id = ?", (file_data['id'],))
@@ -412,29 +489,110 @@ def save_to_database(file_data, space=None):
 
 
 def resolve_links(space=None):
-    """Resolve links by matching target_title to existing files."""
+    """Resolve unresolved links by matching target_title to existing files.
+
+    Matches against (in priority order, preferring non-stub files):
+    1. Relative path suffixes (when target contains '/')
+    2. Exact title (case-insensitive)
+    3. Filename stem / basename without .md (case-insensitive)
+    4. File ID (case-insensitive)
+    5. Normalized title or stem (case-insensitive; '-', '_', spaces equivalent)
+
+    Strips heading (#section), block (^id), .md extension, and table-escaped
+    trailing backslashes before lookup. Existing resolved=1 links are never
+    modified or unresolved.
+    """
     conn = get_connection(space)
     cursor = conn.cursor()
 
-    cursor.execute("""
-        SELECT l.id, l.target_title, f.id as target_id
-        FROM links l
-        LEFT JOIN files f ON LOWER(f.title) = LOWER(l.target_title)
-        WHERE l.resolved = 0
-    """)
+    # Build in-memory lookup maps once (avoids O(N*M) SQL join on LOWER(title)).
+    # Order non-stubs first, then deterministic by id.
+    by_relpath = {}
+    by_title = {}
+    by_stem = {}
+    by_id = {}
+    by_norm_title = {}
+    by_norm_stem = {}
 
-    updates = 0
+    cursor.execute("SELECT id, path, title, COALESCE(is_stub, 0) AS is_stub FROM files ORDER BY is_stub ASC, id ASC")
     for row in cursor.fetchall():
-        if row['target_id']:
-            cursor.execute("""
-                UPDATE links SET target_id = ?, resolved = 1 WHERE id = ?
-            """, (row['target_id'], row['id']))
-            updates += 1
+        fid = row['id']
+        path_str = row['path'] or ''
+        title = (row['title'] or '').strip()
+
+        by_id.setdefault(fid.lower(), fid)
+
+        if title:
+            by_title.setdefault(title.lower(), fid)
+            nt = _normalize_link_key(title)
+            if nt:
+                by_norm_title.setdefault(nt, fid)
+
+        if path_str:
+            p = Path(path_str)
+            stem = p.stem
+            if stem:
+                by_stem.setdefault(stem.lower(), fid)
+                ns = _normalize_link_key(stem)
+                if ns:
+                    by_norm_stem.setdefault(ns, fid)
+
+            # Index normalized relative path suffixes (without .md) for path-prefixed links
+            posix_no_ext = path_str.replace('\\', '/')
+            if posix_no_ext.lower().endswith('.md'):
+                posix_no_ext = posix_no_ext[:-3]
+            parts = [pt for pt in posix_no_ext.lower().split('/') if pt]
+            # Store trailing 2..4 segments (e.g. zettel/foo, 3-knowledge/zettel/foo)
+            for k in range(2, min(len(parts), 5) + 1):
+                suffix = '/'.join(parts[-k:])
+                by_relpath.setdefault(suffix, fid)
+
+    cursor.execute("SELECT id, target_title FROM links WHERE resolved = 0")
+    updates = []
+    for row in cursor.fetchall():
+        raw = (row['target_title'] or '').strip().rstrip('\\').strip()
+        if not raw:
+            continue
+        # Strip heading/block anchors
+        page = raw.split('#', 1)[0].split('^', 1)[0].strip().rstrip('\\').strip()
+        if not page:
+            continue
+        if page.lower().endswith('.md'):
+            page = page[:-3]
+        page_posix = page.replace('\\', '/').strip('/')
+        if not page_posix:
+            continue
+
+        target_id = None
+        if '/' in page_posix:
+            target_id = by_relpath.get(page_posix.lower())
+
+        base = page_posix.rsplit('/', 1)[-1].strip()
+        if not target_id and base:
+            bl = base.lower()
+            target_id = (
+                by_title.get(bl)
+                or by_stem.get(bl)
+                or by_id.get(bl)
+            )
+            if not target_id:
+                bn = _normalize_link_key(base)
+                if bn:
+                    target_id = by_norm_title.get(bn) or by_norm_stem.get(bn)
+
+        if target_id:
+            updates.append((target_id, row['id']))
+
+    if updates:
+        cursor.executemany(
+            "UPDATE links SET target_id = ?, resolved = 1 WHERE id = ?",
+            updates,
+        )
 
     conn.commit()
     conn.close()
-    print(f"Resolved {updates} links")
-    return updates
+    print(f"Resolved {len(updates)} links")
+    return len(updates)
 
 
 def create_stub(title, referenced_by, space='teamspace'):
