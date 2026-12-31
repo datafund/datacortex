@@ -106,17 +106,19 @@ def compute_embeddings_for_space(space: str, force: bool = False) -> dict[str, n
     """
     from .cache import (
         init_embeddings_table,
-        get_cached_embedding,
-        save_embedding,
+        load_all_embeddings,
+        prune_orphan_embeddings,
+        save_embeddings_batch,
         get_stale_embeddings,
     )
 
     conn = get_connection(space)
     init_embeddings_table(conn)
+    prune_orphan_embeddings(conn)
 
-    # Load all documents from files table
+    # Load only title + first 500 chars of content (matches embed_documents & hash)
     cursor = conn.execute("""
-        SELECT id, title, content
+        SELECT id, title, SUBSTR(content, 1, 500) AS content
         FROM files
         ORDER BY id
     """)
@@ -130,6 +132,7 @@ def compute_embeddings_for_space(space: str, force: bool = False) -> dict[str, n
         })
 
     if not docs:
+        conn.close()
         return {}
 
     embeddings = {}
@@ -139,20 +142,22 @@ def compute_embeddings_for_space(space: str, force: bool = False) -> dict[str, n
         print(f"Computing embeddings for {len(docs)} documents (forced)...")
         embeddings = embed_documents(docs)
 
-        # Save all to cache
-        for doc in docs:
-            content_hash = compute_content_hash(doc['title'], doc['content'])
-            save_embedding(conn, doc['id'], embeddings[doc['id']], MODEL_NAME, content_hash)
+        # Save all to cache in a single transaction
+        batch = [
+            (doc['id'], embeddings[doc['id']], MODEL_NAME, compute_content_hash(doc['title'], doc['content']))
+            for doc in docs
+        ]
+        save_embeddings_batch(conn, batch)
     else:
         # Check which are stale
-        stale_ids = get_stale_embeddings(conn, docs)
+        stale_ids = set(get_stale_embeddings(conn, docs))
 
-        # Load cached embeddings for non-stale docs
+        # Load cached embeddings for non-stale docs in one query
+        cached_all = load_all_embeddings(conn)
         for doc in docs:
-            if doc['id'] not in stale_ids:
-                cached = get_cached_embedding(conn, doc['id'])
-                if cached is not None:
-                    embeddings[doc['id']] = cached
+            fid = doc['id']
+            if fid not in stale_ids and fid in cached_all:
+                embeddings[fid] = cached_all[fid]
 
         # Compute only stale embeddings
         if stale_ids:
@@ -160,11 +165,14 @@ def compute_embeddings_for_space(space: str, force: bool = False) -> dict[str, n
             stale_docs = [doc for doc in docs if doc['id'] in stale_ids]
             new_embeddings = embed_documents(stale_docs)
 
-            # Save to cache and add to results
+            # Save to cache in a single transaction and add to results
+            batch = []
             for doc in stale_docs:
                 content_hash = compute_content_hash(doc['title'], doc['content'])
-                save_embedding(conn, doc['id'], new_embeddings[doc['id']], MODEL_NAME, content_hash)
-                embeddings[doc['id']] = new_embeddings[doc['id']]
+                vec = new_embeddings[doc['id']]
+                batch.append((doc['id'], vec, MODEL_NAME, content_hash))
+                embeddings[doc['id']] = vec
+            save_embeddings_batch(conn, batch)
         else:
             print("All embeddings up to date (using cache)")
 

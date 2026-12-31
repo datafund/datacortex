@@ -37,10 +37,12 @@ def _find_datacore_root() -> Path:
 
 DATA_ROOT = _find_datacore_root()
 
-# Add datacore lib to path for importing zettel_db
+# Add module lib (canonical since v3) and datacore lib to path for importing zettel_db
+MODULE_LIB = Path(__file__).resolve().parents[3] / "lib"
 DATACORE_LIB = DATA_ROOT / ".datacore" / "lib"
-if str(DATACORE_LIB) not in sys.path:
-    sys.path.insert(0, str(DATACORE_LIB))
+for _lib in (MODULE_LIB, DATACORE_LIB):
+    if _lib.is_dir() and str(_lib) not in sys.path:
+        sys.path.insert(0, str(_lib))
 
 # Try to import from zettel_db, fall back to direct implementation
 def _discover_spaces():

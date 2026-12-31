@@ -78,6 +78,47 @@ def save_embedding(
     conn.commit()
 
 
+def save_embeddings_batch(
+    conn: sqlite3.Connection,
+    items: list[tuple[str, np.ndarray, str, str]],
+) -> int:
+    """Save or update a batch of embeddings in a single transaction.
+
+    Args:
+        conn: SQLite connection to space database
+        items: Sequence of (file_id, embedding, model, content_hash) tuples
+
+    Returns:
+        Number of rows written
+    """
+    if not items:
+        return 0
+
+    created_at = datetime.now().isoformat()
+    rows = [
+        (file_id, embedding.astype(np.float32).tobytes(), model, content_hash, created_at)
+        for file_id, embedding, model, content_hash in items
+    ]
+    conn.executemany("""
+        INSERT OR REPLACE INTO embeddings (file_id, embedding, model, content_hash, created_at)
+        VALUES (?, ?, ?, ?, ?)
+    """, rows)
+    conn.commit()
+    return len(rows)
+
+
+def prune_orphan_embeddings(conn: sqlite3.Connection) -> int:
+    """Delete embeddings whose file_id no longer exists in the files table."""
+    cursor = conn.execute("""
+        DELETE FROM embeddings
+        WHERE file_id NOT IN (SELECT id FROM files)
+    """)
+    removed = cursor.rowcount if cursor.rowcount is not None else 0
+    if removed:
+        conn.commit()
+    return removed
+
+
 def get_stale_embeddings(conn: sqlite3.Connection, files: list[dict]) -> list[str]:
     """Find file_ids that need embedding recomputation.
 
@@ -94,27 +135,18 @@ def get_stale_embeddings(conn: sqlite3.Connection, files: list[dict]) -> list[st
     """
     from .embeddings import compute_content_hash
 
-    stale_ids = []
+    cached_hashes = {
+        row[0]: row[1]
+        for row in conn.execute("SELECT file_id, content_hash FROM embeddings")
+    }
 
+    stale_ids = []
     for file in files:
         file_id = file['id']
         title = file.get('title', '')
         content = file.get('content', '')
-
-        # Compute current content hash
         current_hash = compute_content_hash(title, content)
-
-        # Check cached embedding
-        cursor = conn.execute("""
-            SELECT content_hash FROM embeddings WHERE file_id = ?
-        """, (file_id,))
-
-        row = cursor.fetchone()
-        if row is None:
-            # No cache entry - needs embedding
-            stale_ids.append(file_id)
-        elif row[0] != current_hash:
-            # Content changed - needs recompute
+        if cached_hashes.get(file_id) != current_hash:
             stale_ids.append(file_id)
 
     return stale_ids
