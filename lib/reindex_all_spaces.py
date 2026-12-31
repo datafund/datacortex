@@ -46,13 +46,33 @@ def index_space(space: str, extra: list[str] | None = None) -> int:
     return subprocess.run(cmd, cwd=_datacore_root()).returncode
 
 
+def embed_space(space: str) -> int:
+    """Run incremental embeddings for a space after reindex (offline-only)."""
+    mod_root = LIB.parent
+    env = os.environ.copy()
+    env.setdefault("HF_HUB_OFFLINE", "1")
+    env.setdefault("TRANSFORMERS_OFFLINE", "1")
+    extra_py = f"{mod_root / 'src'}:{LIB}"
+    env["PYTHONPATH"] = f"{extra_py}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else extra_py
+    cmd = [sys.executable, "-m", "datacortex", "embed", "--space", space]
+    return subprocess.run(cmd, cwd=_datacore_root(), env=env).returncode
+
+
 def main(argv: list[str]) -> int:
+    skip_embed = "--no-embed" in argv
+    pass_args = [a for a in argv if a != "--no-embed"]
     failed = []
     for space in discover():
-        rc = index_space(space) if not argv else index_space(space, argv)
+        rc = index_space(space) if not pass_args else index_space(space, pass_args)
         print(f"reindex {space}: {'ok' if rc == 0 else f'FAILED rc={rc}'}", flush=True)
         if rc != 0:
             failed.append(space)
+            continue
+        if not skip_embed:
+            erc = embed_space(space)
+            print(f"embed {space}: {'ok' if erc == 0 else f'FAILED rc={erc}'}", flush=True)
+            if erc != 0:
+                failed.append(f"{space}:embed")
     print(f"reindex: {len(failed)} space(s) failed" + (f": {', '.join(failed)}" if failed else ""))
     return 1 if failed else 0
 
