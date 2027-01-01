@@ -206,15 +206,29 @@ export function loadConflictReviews(spaceDir: string): ConflictReviewRecord[] {
   if (!Array.isArray(reviewsField)) {
     throw new Error(`Invalid conflict reviews format at ${filePath}: 'reviews' must be an array.`);
   }
-  return reviewsField.filter(
-    (r): r is ConflictReviewRecord =>
-      Boolean(r) &&
-      typeof r === 'object' &&
-      typeof (r as ConflictReviewRecord).pairKey === 'string' &&
-      typeof (r as ConflictReviewRecord).sourceId === 'string' &&
-      typeof (r as ConflictReviewRecord).targetId === 'string' &&
-      ((r as ConflictReviewRecord).status === 'ratified' || (r as ConflictReviewRecord).status === 'rejected'),
-  );
+  const validated: ConflictReviewRecord[] = [];
+  for (let i = 0; i < reviewsField.length; i++) {
+    const r = reviewsField[i];
+    if (!r || typeof r !== 'object' || Array.isArray(r)) {
+      throw new Error(`Invalid conflict review entry at index ${i} in ${filePath}: expected object.`);
+    }
+    const rec = r as Partial<ConflictReviewRecord>;
+    if (
+      typeof rec.pairKey !== 'string' ||
+      !rec.pairKey.trim() ||
+      typeof rec.sourceId !== 'string' ||
+      !rec.sourceId.trim() ||
+      typeof rec.targetId !== 'string' ||
+      !rec.targetId.trim() ||
+      (rec.status !== 'ratified' && rec.status !== 'rejected')
+    ) {
+      throw new Error(
+        `Invalid conflict review entry at index ${i} in ${filePath}: requires non-empty pairKey, sourceId, targetId, and status 'ratified'|'rejected'.`,
+      );
+    }
+    validated.push(rec as ConflictReviewRecord);
+  }
+  return validated;
 }
 
 export function writeFileAtomic(targetPath: string, content: string): void {
@@ -250,23 +264,40 @@ export function writeFileAtomic(targetPath: string, content: string): void {
   }
 }
 
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    // EPERM means the process exists under another user; only ESRCH proves it is gone
+    return code === 'EPERM';
+  }
+}
+
 function withFileLock<T>(lockPath: string, fn: () => T): T {
   fs.mkdirSync(path.dirname(lockPath), { recursive: true });
   const deadline = Date.now() + 5000;
+  const token = `${process.pid}:${Date.now()}:${crypto.randomBytes(6).toString('hex')}`;
   let fd: number | null = null;
   while (fd === null) {
     try {
       fd = fs.openSync(lockPath, 'wx', 0o600);
-      fs.writeFileSync(fd, `${process.pid}\n`, 'utf8');
+      fs.writeFileSync(fd, `${token}\n`, 'utf8');
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (code !== 'EEXIST') throw err;
-      // Clear stale lockfile older than 30s
+      // Only reclaim an aged lockfile (>30s) when the owning PID is provably dead (ESRCH)
       try {
         const st = fs.statSync(lockPath);
         if (Date.now() - st.mtimeMs > 30_000) {
-          fs.unlinkSync(lockPath);
-          continue;
+          const holder = fs.readFileSync(lockPath, 'utf8').trim();
+          const holderPid = Number(holder.split(':', 1)[0]);
+          if (!isPidAlive(holderPid)) {
+            fs.unlinkSync(lockPath);
+            continue;
+          }
         }
       } catch {
         // lock released concurrently; retry
@@ -275,7 +306,6 @@ function withFileLock<T>(lockPath: string, fn: () => T): T {
       if (Date.now() >= deadline) {
         throw new Error(`Timed out waiting for lock file ${lockPath}`);
       }
-      // Short synchronous backoff using Atomics.wait on a private buffer
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
     }
   }
@@ -288,7 +318,10 @@ function withFileLock<T>(lockPath: string, fn: () => T): T {
       // ignore
     }
     try {
-      if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
+      // Only remove lockfile if we still own it
+      if (fs.existsSync(lockPath) && fs.readFileSync(lockPath, 'utf8').trim() === token) {
+        fs.unlinkSync(lockPath);
+      }
     } catch {
       // ignore
     }

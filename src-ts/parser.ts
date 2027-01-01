@@ -91,10 +91,19 @@ function stripMarkdownCodePreserveLines(body: string): string {
       while (runEnd < n && text[runEnd] === '`') runEnd++;
       const tickLen = runEnd - i;
 
-      // Search for a matching closing backtick run of exact length `tickLen`
+      // Search for a matching closing backtick run of exact length `tickLen`, stopping at paragraph breaks (blank lines)
       let j = runEnd;
       let closeStart = -1;
       while (j < n) {
+        if (text[j] === '\n') {
+          let p = j + 1;
+          while (p < n && (text[p] === ' ' || text[p] === '\t')) p++;
+          if (p < n && text[p] === '\n') {
+            break; // CommonMark inline code spans cannot cross blank lines
+          }
+          j++;
+          continue;
+        }
         if (text[j] === '`') {
           let closeEnd = j;
           while (closeEnd < n && text[closeEnd] === '`') closeEnd++;

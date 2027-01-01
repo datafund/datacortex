@@ -268,5 +268,10 @@ Double ticks \`\`contains \` single tick [[DoubleTickCode]] inside\`\` end.
 
     // M1: bare relative markdown link `[B](b.md)` must NOT fall back to another directory's `b.md`
     expect(resolveTarget('b.md', 'markdown-link', '/v/3-knowledge/sub/src.md', idx)).toBeNull();
+
+    // Wave 3b H3: unclosed backtick in paragraph 1 must NOT cross blank line to hide links in paragraph 2
+    const paraMd = `---\ntitle: Para Test\n---\nParagraph one has an unclosed \`backtick here.\n\nParagraph two has [[Visible Link]] and another \`tick.\n`;
+    const paraParsed = parseNote('/v/3-knowledge/para.md', paraMd);
+    expect(paraParsed.edges.map((e) => e.target)).toContain('Visible Link');
   });
 });

@@ -517,6 +517,59 @@ describe('P3: Candidate-conflict detection with mandatory human ratification gat
     expect(row?.status).toBe('rejected');
     expect(row?.pair_key).toBe(expectedPairKey);
 
+    // Wave 3b #2: Malformed review record (e.g. `status: reject` instead of `rejected`) must THROW, never silently erase
+    fs.writeFileSync(
+      renamedReviewsPath,
+      'version: 1\nreviews:\n  - pairKey: a::b\n    sourceId: a\n    targetId: b\n    status: reject\n',
+      'utf8',
+    );
+    expect(() => loadConflictReviews(renamedSpaceDir)).toThrow(/invalid|malformed|status/i);
+    fs.unlinkSync(renamedReviewsPath);
+
+    // Wave 3b #1: If source note write fails during ratify, conflict-reviews.yaml is NOT written as ratified
+    const fileC = path.join(renamedSpaceDir, '3-knowledge', 'zettel', 'policy-c.md');
+    const fileD = path.join(renamedSpaceDir, '3-knowledge', 'zettel', 'policy-d.md');
+    fs.writeFileSync(fileC, `---\ntitle: Policy C\n---\nAlways allow feature C.\n`);
+    fs.writeFileSync(fileD, `---\ntitle: Policy D\n---\nNever allow feature C.\n`);
+    compileSpace({ dataRoot: root, space: 'personal', spaceDir: renamedSpaceDir });
+    const nodeC = db2.prepare("SELECT id FROM graph_nodes WHERE title = 'Policy C'").get() as { id: string };
+    const nodeD = db2.prepare("SELECT id FROM graph_nodes WHERE title = 'Policy D'").get() as { id: string };
+    const cdProps = await proposeConflicts(db2, {
+      pairProvider: async () => [{ sourceId: nodeC.id, targetId: nodeD.id, similarity: 0.9 }],
+      judge: async () => ({ isConflict: true, confidence: 0.9, rationale: 'Conflict C vs D', judgeModel: 'test' }),
+      minSimilarity: 0.7,
+      minConfidence: 0.5,
+    });
+    // Make source directory read-only so writeFileAtomic(fileC) fails
+    const zettelParent = path.dirname(fileC);
+    fs.chmodSync(zettelParent, 0o555);
+    try {
+      expect(() =>
+        ratifyConflictProposal(db2, {
+          proposalId: cdProps[0].id,
+          decision: 'ratify',
+          humanConfirmed: true,
+          spaceDir: renamedSpaceDir,
+        }),
+      ).toThrow();
+      expect(fs.existsSync(renamedReviewsPath)).toBe(false);
+    } finally {
+      fs.chmodSync(zettelParent, 0o755);
+    }
+
+    // Wave 3b #4: Negative re-judgment on a stale pending proposal deletes the obsolete proposal
+    fs.writeFileSync(fileC, `---\ntitle: Policy C\n---\nUpdated policy C with no contradiction.\n`);
+    compileSpace({ dataRoot: root, space: 'personal', spaceDir: renamedSpaceDir });
+    const negRefresh = await proposeConflicts(db2, {
+      pairProvider: async () => [{ sourceId: nodeC.id, targetId: nodeD.id, similarity: 0.9 }],
+      judge: async () => ({ isConflict: false, confidence: 0.9, rationale: 'No longer conflicting', judgeModel: 'test' }),
+      minSimilarity: 0.7,
+      minConfidence: 0.5,
+    });
+    expect(negRefresh.length).toBe(0);
+    const cdAfterNeg = db2.prepare('SELECT id FROM conflict_proposals WHERE id = ?').get(cdProps[0].id);
+    expect(cdAfterNeg).toBeUndefined();
+
     db2.close();
     fs.rmSync(root, { recursive: true, force: true });
   });

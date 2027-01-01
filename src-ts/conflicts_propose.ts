@@ -174,12 +174,8 @@ export const defaultCandidatePairProvider: CandidatePairProvider = async (db, op
           .all() as Array<{ collection: string; rel_path: string; emb: Buffer }>;
         for (const r of rows) {
           const colRoot = collections[r.collection]?.path;
-          let nodeId: string | undefined;
-          if (colRoot) {
-            nodeId = pathToNodeId.get(path.join(colRoot, r.rel_path));
-          } else {
-            nodeId = pathToNodeId.get(path.join(opts.spaceDir, r.rel_path));
-          }
+          if (!colRoot) continue; // Ignore unknown QMD collections rather than binding to unrelated local paths
+          const nodeId = pathToNodeId.get(path.join(colRoot, r.rel_path));
           if (!nodeId || !r.emb) continue;
           const ab = r.emb.buffer.slice(r.emb.byteOffset, r.emb.byteOffset + r.emb.byteLength);
           vectors.push({ nodeId, vec: normalizeFloat32(new Float32Array(ab)) });
@@ -574,6 +570,9 @@ export async function proposeConflicts(
         similarity = ?, confidence = ?, rationale = ?, judge_model = ?, created_at = ?
     WHERE id = ? AND status = 'pending'
   `);
+  const deleteStaleStmt = db.prepare(
+    "DELETE FROM conflict_proposals WHERE id = ? AND status = 'pending'",
+  );
 
   const created: ConflictProposal[] = [];
   const now = new Date().toISOString();
@@ -621,7 +620,14 @@ export async function proposeConflicts(
     };
 
     const verdict = await judge(srcSnap, tgtSnap, pair.similarity);
-    if (!verdict.isConflict || verdict.confidence < minConfidence) continue;
+    if (!verdict.isConflict || verdict.confidence < minConfidence) {
+      // If a previously pending stale proposal no longer conflicts after edits, remove the obsolete row
+      if (existingProp && existingProp.status === 'pending') {
+        deleteStaleStmt.run(existingProp.id);
+        existingProposals.delete(pairKey);
+      }
+      continue;
+    }
 
     let proposalId: number;
     if (existingProp && existingProp.status === 'pending') {
@@ -995,8 +1001,15 @@ export function ratifyConflictProposal(
       validFrom: todayIso,
     });
 
-    // New-H1: Persist authoritative review YAML and source markdown BEFORE committing SQLite so
-    // any write failure rolls back SQLite cleanly and keeps the proposal retryable.
+    // Write authoritative source markdown FIRST (DIP-0004), then persist conflict-reviews.yaml,
+    // then commit SQLite. If source markdown write fails, conflict-reviews.yaml is never written
+    // as `ratified` and SQLite rolls back to `pending` (cleanly retryable, zero split-brain).
+    let writtenToFile: string | null = null;
+    if (changed) {
+      writeFileAtomic(row.source_path, updated);
+      writtenToFile = row.source_path;
+    }
+
     if (spaceDir) {
       upsertConflictReview(spaceDir, {
         pairKey: row.pair_key,
@@ -1015,12 +1028,6 @@ export function ratifyConflictProposal(
         reviewedAt: now,
         reviewedBy: reviewer,
       });
-    }
-
-    let writtenToFile: string | null = null;
-    if (changed) {
-      writeFileAtomic(row.source_path, updated);
-      writtenToFile = row.source_path;
     }
 
     const upd = db

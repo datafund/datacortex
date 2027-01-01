@@ -129,6 +129,15 @@ Mesh VPN connecting fleet hosts securely.
     expect(uniRes.results.length).toBe(1);
     expect(uniRes.results[0].title).toBe('知识 Note');
 
+    // Wave 3b M5: legacy qmd-collections.json without `ignore` inherits QMD_IGNORE_PATTERNS
+    const { resolveQmdCollections, QMD_IGNORE_PATTERNS } = await import('../src-ts/qmd.js');
+    fs.writeFileSync(
+      path.join(spaceDir, '.datacore', 'qmd-collections.json'),
+      JSON.stringify({ collections: { knowledge: { path: path.join(spaceDir, '3-knowledge'), pattern: '**/*.md' } } }),
+    );
+    const cols = resolveQmdCollections(spaceDir);
+    expect(cols.knowledge.ignore).toEqual(QMD_IGNORE_PATTERNS);
+
     db.close();
     fs.rmSync(root, { recursive: true, force: true });
   });
