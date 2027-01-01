@@ -127,6 +127,7 @@ export const tools = [
       space: z.string().optional().describe('Space key (default: personal)'),
       limit: z.number().int().min(1).max(50).optional().describe('Max results (default: 10)'),
       mode: z.enum(['hybrid', 'lex', 'vector']).optional().describe('QMD retrieval mode (default: hybrid)'),
+      expand: z.boolean().optional().describe('Promote active 1-hop typed neighbors and re-rank by recency + centrality (default: true)'),
       as_of: z.string().optional().describe('ISO date YYYY-MM-DD for temporal edge filtering'),
     }),
     handler: async (args, ctx) => {
@@ -141,6 +142,7 @@ export const tools = [
           spaceDir: resolved.info.spaceDir,
           limit: args.limit ?? 10,
           mode: args.mode ?? 'hybrid',
+          expand: args.expand ?? true,
           asOf: args.as_of,
         })
       } finally {

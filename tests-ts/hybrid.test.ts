@@ -149,4 +149,130 @@ Mesh VPN connecting fleet hosts securely.
     db.close();
     fs.rmSync(root, { recursive: true, force: true });
   });
+
+  it('promotes 1-hop typed neighbors and re-ranks by semantic + recency + centrality when expand=true', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'datacortex-expand-'));
+    const spaceDir = path.join(root, '0-personal');
+    const zettelDir = path.join(spaceDir, '3-knowledge', 'zettel');
+    fs.mkdirSync(zettelDir, { recursive: true });
+
+    const seedPath = path.join(zettelDir, 'legacy-proxy.md');
+    fs.writeFileSync(
+      seedPath,
+      `---
+title: Legacy Proxy Design
+epistemic_tier: T3
+---
+# Legacy Proxy Design
+Old proxy setup for outbound HTTP traffic.
+conflicts_with: [[Direct Egress]] — bypasses audit trail
+related: [[Minor Footnote]]
+`,
+    );
+
+    const supersederPath = path.join(zettelDir, 'canonical-egress.md');
+    fs.writeFileSync(
+      supersederPath,
+      `---
+title: Canonical Egress Decision
+epistemic_tier: T1
+---
+# Canonical Egress Decision
+Authoritative architecture replacing the old gateway design.
+supersedes: [[Legacy Proxy Design]] — replaces legacy squid gateway with signed policy proxy
+`,
+    );
+
+    const conflictPath = path.join(zettelDir, 'direct-egress.md');
+    fs.writeFileSync(
+      conflictPath,
+      `---
+title: Direct Egress
+epistemic_tier: T5
+---
+# Direct Egress
+Unrestricted container network access.
+`,
+    );
+
+    const footnotePath = path.join(zettelDir, 'minor-footnote.md');
+    fs.writeFileSync(
+      footnotePath,
+      `---
+title: Minor Footnote
+---
+# Minor Footnote
+Tangential remark.
+`,
+    );
+
+    // Expired edge must NOT be promoted when asOf is after valid_until
+    const expiredPath = path.join(zettelDir, 'expired-note.md');
+    fs.writeFileSync(
+      expiredPath,
+      `---
+title: Expired Proposal
+edges:
+  - target: Legacy Proxy Design
+    type: extends
+    rationale: temporary experiment
+    valid_until: 2026-06-01
+---
+# Expired Proposal
+Old retired experiment.
+`,
+    );
+
+    compileSpace({ dataRoot: root, space: 'personal', spaceDir });
+    const db = new Database(path.join(spaceDir, '.datacore', 'knowledge.db'), { readonly: true });
+
+    const mockQmdSearch = async (): Promise<QmdSearchHit[]> => [
+      {
+        path: seedPath,
+        score: 0.85,
+        snippet: 'Old proxy setup for outbound HTTP traffic.',
+      },
+    ];
+
+    const res = await hybridSearch({
+      query: 'proxy',
+      db,
+      spaceDir,
+      qmdSearch: mockQmdSearch,
+      asOf: '2027-01-01',
+      expand: true,
+      limit: 5,
+    });
+
+    // Direct hit stays #1 thanks to 1.2x direct boost
+    expect(res.results[0].title).toBe('Legacy Proxy Design');
+    expect(res.results[0].expanded).toBe(false);
+    expect(res.results[0].ranking?.directBoost).toBe(1.2);
+
+    // Active 1-hop neighbors are promoted into ranked results
+    const titles = res.results.map((r) => r.title);
+    expect(titles).toContain('Canonical Egress Decision');
+    expect(titles).toContain('Direct Egress');
+    expect(titles).toContain('Minor Footnote');
+
+    // Temporally expired neighbor is NOT promoted
+    expect(titles).not.toContain('Expired Proposal');
+
+    // Typed neighbors (conflicts_with 0.95 / supersedes 0.92) outrank bare `related` (0.65)
+    const idxConflict = titles.indexOf('Direct Egress');
+    const idxSuperseder = titles.indexOf('Canonical Egress Decision');
+    const idxFootnote = titles.indexOf('Minor Footnote');
+    expect(idxConflict).toBeLessThan(idxFootnote);
+    expect(idxSuperseder).toBeLessThan(idxFootnote);
+
+    const supersederHit = res.results[idxSuperseder];
+    expect(supersederHit.expanded).toBe(true);
+    expect(supersederHit.expandedFrom?.edgeType).toBe('supersedes');
+    expect(supersederHit.expandedFrom?.title).toBe('Legacy Proxy Design');
+    expect(supersederHit.epistemicTier).toBe('T1');
+    expect(supersederHit.snippet).toContain('Authoritative architecture');
+
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
 });

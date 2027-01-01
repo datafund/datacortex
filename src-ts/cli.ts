@@ -91,7 +91,7 @@ async function main(): Promise<void> {
         'Commands:',
         '  compile                        Compile markdown files into derived SQLite edges + graph.json',
         '  qmd-index [--embed]            Index space markdown into per-space QMD SQLite store',
-        '  search <query>                 Hybrid search (QMD recall + 1-hop typed edges + conflicts)',
+        '  search <query>                 Hybrid search (QMD recall + 1-hop typed-neighbor expansion + conflicts)',
         '  lineage <node>                 Deterministic extends/implements/supersedes/requires chains',
         '  conflicts <node>               Active conflicts_with edges (honoring temporal bounds)',
         '  backlinks <node>               Inbound links with edge type and rationale',
@@ -102,7 +102,7 @@ async function main(): Promise<void> {
         '  conflicts-list [--status X]    P3: List conflict proposals (pending|ratified|rejected|all)',
         '  conflicts-ratify <id>          P3: CLI-only human gate (requires --human-confirmed)',
         '  suggest-links <notePath>       #625: Read-only outbound + inbound MOC link suggestions',
-        'Options: --space <key> --as-of YYYY-MM-DD --limit N --mode hybrid|lex|vector --max-passes N',
+        'Options: --space <key> --as-of YYYY-MM-DD --limit N --mode hybrid|lex|vector --no-expand --max-passes N',
       ].join('\n'),
     );
     return;
@@ -352,6 +352,7 @@ async function main(): Promise<void> {
         process.exit(1);
       }
       const rerank = !args.includes('--no-rerank');
+      const expand = !args.includes('--no-expand');
       const res = await hybridSearch({
         query: target,
         db,
@@ -360,6 +361,7 @@ async function main(): Promise<void> {
         asOf,
         mode: modeRaw as 'hybrid' | 'lex' | 'vector',
         rerank,
+        expand,
       });
       console.log(JSON.stringify(res, null, 2));
       return;

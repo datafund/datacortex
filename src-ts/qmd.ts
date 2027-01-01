@@ -2,11 +2,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
 import { createStore, type QMDStore } from '@tobilu/qmd';
-import { getConflicts, getNeighbors, type RelatedEdgeView } from './queries.js';
+import {
+  getConflicts,
+  getNeighbors,
+  isTemporallyActive,
+  type RelatedEdgeView,
+} from './queries.js';
 import {
   DEFAULT_SCAN_SUBDIRS,
   hasGraphNodesTable,
+  normalizeIsoDate,
   writeFileAtomic,
+  type EdgeType,
   type EpistemicTierCode,
 } from './schema.js';
 
@@ -26,11 +33,26 @@ export interface HybridResult {
   epistemicTier: EpistemicTierCode | null;
   conflicts: RelatedEdgeView[];
   relatedEdges: RelatedEdgeView[];
+  expanded?: boolean;
+  expandedFrom?: {
+    nodeId: string;
+    title: string;
+    edgeType: EdgeType;
+    direction: 'outbound' | 'inbound';
+    rationale: string | null;
+  };
+  ranking?: {
+    baseScore: number;
+    recencyScore: number;
+    centralityScore: number;
+    directBoost: number;
+  };
 }
 
 export interface HybridSearchResponse {
   query: string;
   engine: 'qmd-hybrid' | 'qmd-lex' | 'qmd-vector' | 'fts5-fallback';
+  expanded?: boolean;
   results: HybridResult[];
 }
 
@@ -299,10 +321,88 @@ function safeRealpath(p: string): string {
   }
 }
 
+const EDGE_EXPANSION_WEIGHT: Record<EdgeType, number> = {
+  conflicts_with: 0.95,
+  supersedes: 0.92,
+  implements: 0.85,
+  extends: 0.85,
+  requires: 0.85,
+  related: 0.65,
+};
+
+function clamp01(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(1, value));
+}
+
+function computeRecencyScore(updatedAt: string | null | undefined, asOf?: string): number {
+  if (!updatedAt) return 0;
+  const parsed = Date.parse(updatedAt);
+  if (!Number.isFinite(parsed)) return 0;
+  const refIso = normalizeIsoDate(asOf);
+  const refMs = refIso ? Date.parse(`${refIso}T23:59:59Z`) : Date.now();
+  const ageDays = (refMs - parsed) / 86_400_000;
+  if (ageDays <= 0) return 1;
+  if (ageDays >= 30) return 0;
+  return Number((1 - ageDays / 30).toFixed(4));
+}
+
+function computeDegreeMap(
+  db: Database.Database,
+  asOf?: string,
+): { degrees: Map<string, number>; maxDegree: number } {
+  const degrees = new Map<string, number>();
+  const rows = db
+    .prepare(
+      'SELECT source_id, target_id, valid_from, valid_until FROM edges WHERE resolved = 1 AND target_id IS NOT NULL AND source_id != target_id',
+    )
+    .all() as Array<{
+    source_id: string;
+    target_id: string;
+    valid_from: string | null;
+    valid_until: string | null;
+  }>;
+  let maxDegree = 0;
+  for (const r of rows) {
+    if (!isTemporallyActive(r.valid_from, r.valid_until, asOf)) continue;
+    const sDeg = (degrees.get(r.source_id) ?? 0) + 1;
+    const tDeg = (degrees.get(r.target_id) ?? 0) + 1;
+    degrees.set(r.source_id, sDeg);
+    degrees.set(r.target_id, tDeg);
+    if (sDeg > maxDegree) maxDegree = sDeg;
+    if (tDeg > maxDegree) maxDegree = tDeg;
+  }
+  return { degrees, maxDegree };
+}
+
+function computeCentralityScore(degree: number, maxDegree: number): number {
+  if (maxDegree <= 0 || degree <= 0) return 0;
+  return Number((Math.log1p(degree) / Math.log1p(maxDegree)).toFixed(4));
+}
+
+function readNoteSnippet(filePath: string, fallback: string): string {
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    let body = raw;
+    if (body.startsWith('---')) {
+      const end = body.indexOf('\n---', 3);
+      if (end !== -1) body = body.slice(end + 4);
+    }
+    const clean = body.replace(/\s+/g, ' ').trim();
+    if (clean) return clean.slice(0, 300);
+  } catch {
+    // fall back to rationale/title if file is unreadable
+  }
+  return fallback.slice(0, 300);
+}
+
 /**
  * Hybrid retrieval: QMD recall -> deterministic graph traversal enrichment.
  * Never replaces graph traversal with vectors; attaches epistemic tier,
  * 1-hop typed edges, and active conflict alerts to every retrieved hit.
+ * When `expand: true`, promotes active 1-hop typed neighbors into the candidate
+ * pool and re-ranks using semantic score + 30-day recency + log-degree centrality
+ * with a 1.2x direct-hit boost (ported from legacy retriever/ranker).
  * Safe on legacy-only databases without compiled `graph_nodes` (H5).
  */
 export async function hybridSearch(opts: {
@@ -313,19 +413,22 @@ export async function hybridSearch(opts: {
   asOf?: string;
   mode?: 'hybrid' | 'lex' | 'vector';
   rerank?: boolean;
+  expand?: boolean;
   qmdSearch?: (query: string, limit: number) => Promise<QmdSearchHit[]>;
 }): Promise<HybridSearchResponse> {
   const limit = opts.limit ?? 10;
+  const expand = opts.expand ?? false;
+  const seedLimit = expand ? Math.max(limit, 10) : limit;
   const mode = opts.mode ?? 'hybrid';
   let engine: HybridSearchResponse['engine'] =
     mode === 'lex' ? 'qmd-lex' : mode === 'vector' ? 'qmd-vector' : 'qmd-hybrid';
 
   let rawHits: QmdSearchHit[];
   if (opts.qmdSearch) {
-    rawHits = await opts.qmdSearch(opts.query, limit);
+    rawHits = await opts.qmdSearch(opts.query, seedLimit);
   } else {
     rawHits = await querySpaceQmd(opts.spaceDir, opts.query, {
-      limit,
+      limit: seedLimit,
       mode,
       rerank: opts.rerank,
     });
@@ -345,7 +448,7 @@ export async function hybridSearch(opts: {
             ORDER BY rank
             LIMIT ?
           `)
-          .all(safeQuery, limit) as Array<{ path: string; title: string; snippet: string }>;
+          .all(safeQuery, seedLimit) as Array<{ path: string; title: string; snippet: string }>;
         if (ftsRows.length > 0) {
           engine = 'fts5-fallback';
           rawHits = ftsRows.map((r, i) => ({
@@ -367,6 +470,7 @@ export async function hybridSearch(opts: {
     return {
       query: opts.query,
       engine,
+      ...(expand ? { expanded: false } : {}),
       results: rawHits.slice(0, limit).map((hit) => ({
         nodeId: null,
         title: hit.title ?? path.basename(hit.path, '.md'),
@@ -380,42 +484,39 @@ export async function hybridSearch(opts: {
     };
   }
 
+  interface NodeRow {
+    id: string;
+    title: string;
+    path: string;
+    epistemic_tier: EpistemicTierCode | null;
+    updated_at: string | null;
+  }
+
   const nodeLookup = opts.db.prepare(
-    'SELECT id, title, path, epistemic_tier FROM graph_nodes WHERE path = ? LIMIT 1',
+    'SELECT id, title, path, epistemic_tier, updated_at FROM graph_nodes WHERE path = ? LIMIT 1',
+  );
+  const nodeById = opts.db.prepare(
+    'SELECT id, title, path, epistemic_tier, updated_at FROM graph_nodes WHERE id = ? LIMIT 1',
   );
 
   // Lazy realpath fallback index only if a direct path lookup misses (handles /var vs /private/var symlinks)
-  let realpathIndex: Map<
-    string,
-    { id: string; title: string; path: string; epistemic_tier: EpistemicTierCode | null }
-  > | null = null;
+  let realpathIndex: Map<string, NodeRow> | null = null;
 
-  const findNodeByPath = (
-    hitPath: string,
-  ): { id: string; title: string; path: string; epistemic_tier: EpistemicTierCode | null } | undefined => {
-    const direct = nodeLookup.get(hitPath) as
-      | { id: string; title: string; path: string; epistemic_tier: EpistemicTierCode | null }
-      | undefined;
+  const findNodeByPath = (hitPath: string): NodeRow | undefined => {
+    const direct = nodeLookup.get(hitPath) as NodeRow | undefined;
     if (direct) return direct;
 
     const hitReal = safeRealpath(hitPath);
     if (hitReal !== hitPath) {
-      const realHit = nodeLookup.get(hitReal) as
-        | { id: string; title: string; path: string; epistemic_tier: EpistemicTierCode | null }
-        | undefined;
+      const realHit = nodeLookup.get(hitReal) as NodeRow | undefined;
       if (realHit) return realHit;
     }
 
     if (!realpathIndex) {
       realpathIndex = new Map();
       const all = opts.db
-        .prepare('SELECT id, title, path, epistemic_tier FROM graph_nodes')
-        .all() as Array<{
-        id: string;
-        title: string;
-        path: string;
-        epistemic_tier: EpistemicTierCode | null;
-      }>;
+        .prepare('SELECT id, title, path, epistemic_tier, updated_at FROM graph_nodes')
+        .all() as NodeRow[];
       for (const n of all) {
         realpathIndex.set(safeRealpath(n.path), n);
       }
@@ -423,41 +524,173 @@ export async function hybridSearch(opts: {
     return realpathIndex.get(hitReal);
   };
 
-  const results: HybridResult[] = rawHits.slice(0, limit).map((hit) => {
+  if (!expand) {
+    const results: HybridResult[] = rawHits.slice(0, limit).map((hit) => {
+      const node = findNodeByPath(hit.path);
+
+      if (!node) {
+        return {
+          nodeId: null,
+          title: hit.title ?? path.basename(hit.path, '.md'),
+          path: hit.path,
+          score: hit.score,
+          snippet: hit.snippet,
+          epistemicTier: null,
+          conflicts: [],
+          relatedEdges: [],
+        };
+      }
+
+      const conflicts = getConflicts(opts.db, node.id, { asOf: opts.asOf });
+      const allNeighbors = getNeighbors(opts.db, node.id, { asOf: opts.asOf });
+      const relatedEdges = allNeighbors.filter((e) => e.edgeType !== 'conflicts_with');
+
+      return {
+        nodeId: node.id,
+        title: node.title,
+        path: node.path,
+        score: hit.score,
+        snippet: hit.snippet,
+        epistemicTier: node.epistemic_tier,
+        conflicts,
+        relatedEdges,
+      };
+    });
+
+    return {
+      query: opts.query,
+      engine,
+      results,
+    };
+  }
+
+  // Expanded mode: 1-hop active typed-neighbor promotion + centrality/recency re-ranking
+  const { degrees, maxDegree } = computeDegreeMap(opts.db, opts.asOf);
+  const directNodeIds = new Set<string>();
+  const directCandidates: HybridResult[] = [];
+  const expandedMap = new Map<
+    string,
+    {
+      node: NodeRow;
+      inheritedScore: number;
+      from: NonNullable<HybridResult['expandedFrom']>;
+    }
+  >();
+
+  for (const hit of rawHits.slice(0, seedLimit)) {
     const node = findNodeByPath(hit.path);
+    const baseScore = clamp01(hit.score);
 
     if (!node) {
-      return {
+      const finalScore = Number((baseScore * 0.7 * 1.2).toFixed(4));
+      directCandidates.push({
         nodeId: null,
         title: hit.title ?? path.basename(hit.path, '.md'),
         path: hit.path,
-        score: hit.score,
+        score: finalScore,
         snippet: hit.snippet,
         epistemicTier: null,
         conflicts: [],
         relatedEdges: [],
-      };
+        expanded: false,
+        ranking: { baseScore, recencyScore: 0, centralityScore: 0, directBoost: 1.2 },
+      });
+      continue;
     }
 
-    const conflicts = getConflicts(opts.db, node.id, { asOf: opts.asOf });
+    if (directNodeIds.has(node.id)) continue;
+    directNodeIds.add(node.id);
+
     const allNeighbors = getNeighbors(opts.db, node.id, { asOf: opts.asOf });
+    const conflicts = allNeighbors.filter((e) => e.edgeType === 'conflicts_with');
     const relatedEdges = allNeighbors.filter((e) => e.edgeType !== 'conflicts_with');
 
-    return {
+    const recencyScore = computeRecencyScore(node.updated_at, opts.asOf);
+    const centralityScore = computeCentralityScore(degrees.get(node.id) ?? 0, maxDegree);
+    const finalScore = Number(
+      ((baseScore * 0.7 + recencyScore * 0.15 + centralityScore * 0.15) * 1.2).toFixed(4),
+    );
+
+    directCandidates.push({
       nodeId: node.id,
       title: node.title,
       path: node.path,
-      score: hit.score,
+      score: finalScore,
       snippet: hit.snippet,
       epistemicTier: node.epistemic_tier,
       conflicts,
       relatedEdges,
-    };
+      expanded: false,
+      ranking: { baseScore, recencyScore, centralityScore, directBoost: 1.2 },
+    });
+
+    // Collect 1-hop active resolved neighbors for expansion
+    for (const edge of allNeighbors) {
+      if (!edge.resolved || !edge.otherId || edge.otherId === node.id) continue;
+      const weight = EDGE_EXPANSION_WEIGHT[edge.edgeType] ?? 0.65;
+      const inheritedScore = Number((baseScore * weight).toFixed(4));
+      const existing = expandedMap.get(edge.otherId);
+      if (!existing || inheritedScore > existing.inheritedScore) {
+        const neighborNode = nodeById.get(edge.otherId) as NodeRow | undefined;
+        if (!neighborNode) continue;
+        expandedMap.set(edge.otherId, {
+          node: neighborNode,
+          inheritedScore,
+          from: {
+            nodeId: node.id,
+            title: node.title,
+            edgeType: edge.edgeType,
+            direction: edge.direction,
+            rationale: edge.rationale,
+          },
+        });
+      }
+    }
+  }
+
+  const expandedCandidates: HybridResult[] = [];
+  for (const [neighborId, info] of expandedMap.entries()) {
+    if (directNodeIds.has(neighborId)) continue;
+    const recencyScore = computeRecencyScore(info.node.updated_at, opts.asOf);
+    const centralityScore = computeCentralityScore(degrees.get(neighborId) ?? 0, maxDegree);
+    const finalScore = Number(
+      (info.inheritedScore * 0.65 + recencyScore * 0.15 + centralityScore * 0.2).toFixed(4),
+    );
+    const allNeighbors = getNeighbors(opts.db, neighborId, { asOf: opts.asOf });
+    const conflicts = allNeighbors.filter((e) => e.edgeType === 'conflicts_with');
+    const relatedEdges = allNeighbors.filter((e) => e.edgeType !== 'conflicts_with');
+    const snippet = readNoteSnippet(info.node.path, info.from.rationale ?? info.node.title);
+
+    expandedCandidates.push({
+      nodeId: info.node.id,
+      title: info.node.title,
+      path: info.node.path,
+      score: finalScore,
+      snippet,
+      epistemicTier: info.node.epistemic_tier,
+      conflicts,
+      relatedEdges,
+      expanded: true,
+      expandedFrom: info.from,
+      ranking: {
+        baseScore: info.inheritedScore,
+        recencyScore,
+        centralityScore,
+        directBoost: 1.0,
+      },
+    });
+  }
+
+  const merged = [...directCandidates, ...expandedCandidates].sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (Boolean(a.expanded) !== Boolean(b.expanded)) return a.expanded ? 1 : -1;
+    return a.path.localeCompare(b.path);
   });
 
   return {
     query: opts.query,
     engine,
-    results,
+    expanded: true,
+    results: merged.slice(0, limit),
   };
 }
