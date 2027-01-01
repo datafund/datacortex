@@ -1,6 +1,6 @@
 ---
-summary: "Knowledge graph — semantic search, graph statistics, link analysis, and visualization"
-triggers: ["knowledge graph", "search for", "find backlinks", "orphan documents", "graph stats"]
+summary: "Knowledge graph — typed edges, link health, and QMD hybrid semantic search"
+triggers: ["knowledge graph", "search for", "find backlinks", "orphan documents", "graph stats", "link health", "lineage", "conflicts"]
 context: on_match
 ---
 
@@ -8,53 +8,67 @@ context: on_match
 
 ## Purpose
 
-Indexes Datacore knowledge bases (markdown, org-mode) and provides semantic search, link analysis, and interactive graph visualization. Shows how documents connect through wiki-links and tags. Includes temporal pulse snapshots for tracking knowledge growth over time.
+Compiles Datacore markdown knowledge bases into a derived typed edge graph (`edges.db` + `graph.json`, DIP-0004) and pairs deterministic graph traversal with QMD hybrid semantic search.
 
 ## Quick Start
-> Say "knowledge graph" to launch the interactive graph explorer.
+
+```bash
+datacortex-graph compile --space personal
+datacortex-graph qmd-index --space personal --embed
+datacortex-graph search "query" --space personal
+datacortex-graph health --space personal
+```
 
 ## How It Works
 
-### Indexing & Search
-Reads from the shared zettel database (`zettel_db.py`). Provides full-text search, backlink discovery, orphan detection, and task queries across all indexed content.
+### Typed Edge Graph (DIP-0004)
+Files remain the source of truth. `compiler.ts` parses plain wikilinks (`related`) and typed edges (`extends`, `implements`, `supersedes`, `requires`, `conflicts_with`) with rationales and `valid_from`/`valid_until` bounds into per-space derived SQLite (`<space>/.datacore/edges.db`) and `graph.json`.
 
-### Graph Visualization
-D3.js force-directed graph with zoom/pan, node filtering (space, type, degree), timeline slider for pulse history, and minimap. Served via FastAPI on port 8765.
+### Hybrid Retrieval
+`qmd.ts` runs local QMD recall (BM25 + GGUF vectors), expands 1-hop typed neighbors from the edge graph, applies 30-day recency + log-degree centrality re-ranking, and attaches active `conflicts_with` alerts. `datacore-mcp` loads `dist/index.js` in-process for `datacore_search(method="semantic")`.
 
-### Pulse Snapshots
-Timestamped graph snapshots for tracking how the knowledge base evolves. Generate, list, and diff pulses over time.
+### Link Health & Conflict Governance
+- **Link health (`health`, `orphans`, `suggest_links`):** detects orphans, dead-ends, and top unresolved wikilink targets with repair suggestions.
+- **P2 edge-context embeddings (`embed-edges`, `search-edges`):** derived semantic search over source + relation + target + rationale.
+- **P3 candidate conflicts (`conflicts-propose`, `conflicts-ratify`):** stages proposals as `pending` only; ratifying a conflict edge requires the CLI `--human-confirmed` gate.
 
-## Agents & Commands
+## MCP Tools & Commands
 
 | Name | Type | When to use |
 |------|------|-------------|
-| `/datacortex` | command | Interactive graph exploration with web UI |
-| `datacortex` | skill | Knowledge graph queries and visualization |
-| `search` | tool | Full-text search across indexed content |
-| `backlinks` | tool | Find all documents linking to a file |
-| `orphans` | tool | Find unlinked documents |
-| `stats` | tool | Graph and database statistics |
-| `tasks` | tool | Query tasks from indexed org files |
-| `patterns` | tool | Query learning patterns |
+| `/datacortex` | command | Graph compile, hybrid search, health, lineage, conflicts |
+| `datacortex` | skill | Knowledge graph queries and link health |
+| `search` | tool | Hybrid search (QMD recall + 1-hop typed edges + conflict alerts) |
+| `compile` | tool | Rebuild derived SQLite edges + `graph.json` |
+| `stats` | tool | Graph statistics (nodes, typed edges, resolution rate, orphans) |
+| `backlinks` | tool | Inbound links with edge type and rationale |
+| `lineage` | tool | Deterministic `extends`/`implements`/`supersedes`/`requires` chains |
+| `conflicts` | tool | Active `conflicts_with` edges honoring temporal bounds |
+| `health` | tool | Link-health report with repair suggestions |
+| `orphans` | tool | Unlinked documents |
+| `search_edges` | tool | Semantic search over edge-context embeddings |
+| `propose_conflicts` | tool | Stage candidate conflicts (`pending` only) |
+| `list_conflict_proposals` | tool | Inspect P3 conflict proposals |
+| `suggest_links` | tool | Link-on-capture outbound + MOC suggestions |
+| `tasks` | tool | Query indexed org tasks (via retained Python zettel DB) |
+| `patterns` | tool | Query indexed learning patterns |
 | `find_by_skill` | tool | Find agents by skill keyword |
 
 ## Key Paths
 
 | Path | Purpose |
 |------|---------|
-| `src/datacortex/` | Python package (core, indexer, metrics, pulse, api, cli) |
-| `frontend/` | D3.js graph visualization |
-| `config/datacortex.yaml` | Base configuration |
-| `config/datacortex.local.yaml` | User overrides (gitignored) |
-| `pulses/` | Generated snapshots (gitignored) |
+| `src-ts/` | TypeScript v2 graph, QMD hybrid search, P2/P3 engine |
+| `dist/` | Compiled JS (`dist/index.js`, `dist/cli.js`) |
+| `tools/index.js` | Datacore MCP tool adapter |
+| `tests-ts/` | Vitest test suite |
+| `lib/` | Retained Python zettel DB & org query utilities (`zettel_db.py`, `zettel_processor.py`, `query_library.py`, `wikilink_repair.py`) + eval shims |
 
 ## Setup
 
+```bash
+cd .datacore/modules/datacortex && npm ci && npm run build
 ```
-cd /path/to/datacortex && pip install -e .
-```
-
-Reuses `~/.datacore/lib/zettel_db.py` and `zettel_processor.py` -- no separate database setup needed.
 
 ---
 

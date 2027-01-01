@@ -1,7 +1,7 @@
 manifest_version: 2
 name: datacortex
 version: 2.0.0-alpha.1
-description: "Knowledge graph — typed edges, link health, semantic search (QMD), and visualization"
+description: "Knowledge graph — typed edges, link health, and QMD hybrid semantic search"
 author: datacore-one
 repository: https://github.com/datafund/datacortex
 license: MIT
