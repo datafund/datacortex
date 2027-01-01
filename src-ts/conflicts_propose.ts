@@ -317,6 +317,130 @@ export const defaultHeuristicConflictJudge: ConflictJudge = async (source, targe
   };
 };
 
+export interface GeminiConflictJudgeOptions {
+  apiKey: string;
+  model?: string;
+  endpointBase?: string;
+  fetchImpl?: typeof fetch;
+  timeoutMs?: number;
+}
+
+function stripJsonFence(raw: string): string {
+  const trimmed = raw.trim();
+  const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  return fenced ? fenced[1].trim() : trimmed;
+}
+
+/**
+ * External LLM conflict judge backed by the Gemini REST API.
+ * Caller supplies the API key (for example via the local credentials broker);
+ * this module never reads `.env` files and never echoes the key in URLs or errors.
+ * Proposals still land ONLY as `status = 'pending'` and require human ratification.
+ */
+export function createGeminiConflictJudge(opts: GeminiConflictJudgeOptions): ConflictJudge {
+  const apiKey = opts.apiKey.trim();
+  if (!apiKey) {
+    throw new Error('createGeminiConflictJudge requires a non-empty apiKey.');
+  }
+  const model = opts.model ?? 'gemini-2.5-flash';
+  const endpointBase = (opts.endpointBase ?? 'https://generativelanguage.googleapis.com/v1beta').replace(/\/+$/, '');
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const timeoutMs = opts.timeoutMs ?? 30_000;
+
+  return async (source, target, similarity): Promise<ConflictJudgment> => {
+    const prompt = [
+      'You are an epistemic consistency reviewer for a personal knowledge graph.',
+      'Determine whether Note A and Note B make genuinely conflicting or mutually incompatible claims, rules, or architectural decisions.',
+      'Related or complementary notes are NOT conflicts. Only mark isConflict=true when following or believing both simultaneously creates a concrete contradiction.',
+      'Respond with strict JSON only: {"isConflict": boolean, "confidence": number (0.0 to 1.0), "rationale": "one-line explanation"}',
+      '',
+      `Embedding similarity: ${similarity.toFixed(4)}`,
+      `--- Note A: ${source.title} (${source.relPath}) ---`,
+      source.content.slice(0, 1800),
+      '',
+      `--- Note B: ${target.title} (${target.relPath}) ---`,
+      target.content.slice(0, 1800),
+    ].join('\n');
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+    let res: Response;
+    try {
+      res = await fetchImpl(`${endpointBase}/models/${encodeURIComponent(model)}:generateContent`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-goog-api-key': apiKey,
+        },
+        body: JSON.stringify({
+          contents: [{ role: 'user', parts: [{ text: prompt }] }],
+          generationConfig: {
+            temperature: 0.1,
+            responseMimeType: 'application/json',
+          },
+        }),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (!res.ok) {
+      throw new Error(`Gemini conflict judge failed with HTTP ${res.status} (${model}).`);
+    }
+
+    const payload = (await res.json()) as {
+      candidates?: Array<{
+        content?: {
+          parts?: Array<{ text?: string }>;
+        };
+      }>;
+    };
+    const rawText = payload.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
+    if (!rawText.trim()) {
+      return {
+        isConflict: false,
+        confidence: 0,
+        rationale: 'Empty response from Gemini judge.',
+        judgeModel: `gemini:${model}`,
+      };
+    }
+
+    let parsed: { isConflict?: unknown; confidence?: unknown; rationale?: unknown };
+    try {
+      parsed = JSON.parse(stripJsonFence(rawText)) as {
+        isConflict?: unknown;
+        confidence?: unknown;
+        rationale?: unknown;
+      };
+    } catch {
+      return {
+        isConflict: false,
+        confidence: 0,
+        rationale: 'Unparseable JSON response from Gemini judge.',
+        judgeModel: `gemini:${model}`,
+      };
+    }
+
+    const rawConf = typeof parsed.confidence === 'number' && Number.isFinite(parsed.confidence)
+      ? parsed.confidence
+      : 0;
+    const confidence = Number(Math.max(0, Math.min(1, rawConf)).toFixed(3));
+    const rationale =
+      typeof parsed.rationale === 'string' && parsed.rationale.trim()
+        ? parsed.rationale.trim().replace(/\s+/g, ' ').slice(0, 320)
+        : 'No rationale returned by Gemini judge.';
+
+    return {
+      isConflict: Boolean(parsed.isConflict),
+      confidence,
+      rationale,
+      judgeModel: `gemini:${model}`,
+    };
+  };
+}
+
 export interface ProposeConflictsOptions {
   spaceDir?: string;
   pairProvider?: CandidatePairProvider;

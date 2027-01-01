@@ -12,6 +12,7 @@ import {
   searchEdgesSemantic,
 } from './edge_embeddings.js';
 import {
+  createGeminiConflictJudge,
   listConflictProposals,
   proposeConflicts,
   ratifyConflictProposal,
@@ -113,13 +114,27 @@ async function main(): Promise<void> {
     if (cmd === 'conflicts-propose') {
       const minSim = Number(getArg(args, '--min-similarity') ?? '0.72');
       const minConf = Number(getArg(args, '--min-confidence') ?? '0.5');
+      const judgeKind = getArg(args, '--judge') ?? 'heuristic';
+      let judge;
+      if (judgeKind === 'gemini') {
+        const apiKey = process.env.GEMINI_API_KEY ?? '';
+        if (!apiKey.trim()) {
+          console.error('GEMINI_API_KEY environment variable is required for --judge gemini (supply via `creds get gemini-api-key`).');
+          process.exit(1);
+        }
+        judge = createGeminiConflictJudge({
+          apiKey,
+          model: getArg(args, '--gemini-model') ?? 'gemini-2.5-flash',
+        });
+      }
       const proposals = await proposeConflicts(db, {
         spaceDir: spaceInfo.spaceDir,
+        judge,
         minSimilarity: minSim,
         minConfidence: minConf,
         limit,
       });
-      console.log(JSON.stringify({ staged: proposals.length, proposals }, null, 2));
+      console.log(JSON.stringify({ staged: proposals.length, judge: judgeKind, proposals }, null, 2));
       return;
     }
 
