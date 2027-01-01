@@ -10,16 +10,43 @@ builtin: true
 provides:
   tools:
     - name: search
-      description: "Full-text search across all indexed content"
+      description: "Hybrid search across indexed knowledge (QMD recall + 1-hop typed edges + conflict alerts)"
+      handler: tools/index.js
+    - name: compile
+      description: "Compile markdown files into derived SQLite edges table and graph.json (DIP-0004)"
       handler: tools/index.js
     - name: stats
-      description: "Graph and database statistics (node counts, link density, table sizes)"
+      description: "Graph and database statistics (nodes, typed edges, resolution rate, orphans)"
       handler: tools/index.js
     - name: backlinks
-      description: "Find all documents linking to a given file path"
+      description: "Find all documents linking to a given node with edge type and rationale"
+      handler: tools/index.js
+    - name: lineage
+      description: "Trace deterministic extends/implements/supersedes/requires chains for a note"
+      handler: tools/index.js
+    - name: conflicts
+      description: "List active conflicts_with edges for a note (honoring temporal validity bounds)"
+      handler: tools/index.js
+    - name: health
+      description: "Link-health report (#626): orphans, dead-ends, top unresolved targets with repair suggestions"
       handler: tools/index.js
     - name: orphans
-      description: "Find unlinked documents (no incoming/outgoing links)"
+      description: "Find unlinked documents (no incoming/outgoing resolved edges)"
+      handler: tools/index.js
+    - name: search_edges
+      description: "P2 semantic relation search over derived edge-context embeddings"
+      handler: tools/index.js
+    - name: propose_conflicts
+      description: "P3 candidate-conflict discovery (stages pending proposals only; never auto-asserts)"
+      handler: tools/index.js
+    - name: list_conflict_proposals
+      description: "List P3 candidate conflict proposals awaiting or after human review"
+      handler: tools/index.js
+    - name: ratify_conflict
+      description: "Human ratification gate for P3 conflict proposals (requires human_confirmed=true)"
+      handler: tools/index.js
+    - name: suggest_links
+      description: "Link-on-capture helper (#625): read-only outbound + inbound MOC link suggestions"
       handler: tools/index.js
     - name: tasks
       description: "Query tasks from indexed org files"

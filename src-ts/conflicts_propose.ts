@@ -1,0 +1,631 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import Database from 'better-sqlite3';
+import { ensureGraphSchema } from './schema.js';
+import { getSpaceQmdDbPath } from './qmd.js';
+
+export class HumanConfirmationRequiredError extends Error {
+  constructor(message = 'Conflict ratification requires explicit humanConfirmed: true — conflicts are never auto-asserted.') {
+    super(message);
+    this.name = 'HumanConfirmationRequiredError';
+  }
+}
+
+export interface NodeSnapshot {
+  id: string;
+  title: string;
+  path: string;
+  relPath: string;
+  content: string;
+}
+
+export interface CandidatePair {
+  sourceId: string;
+  targetId: string;
+  similarity: number;
+}
+
+export type CandidatePairProvider = (
+  db: Database.Database,
+  opts: { minSimilarity: number; maxPairs: number; spaceDir?: string },
+) => Promise<CandidatePair[]>;
+
+export interface ConflictJudgment {
+  isConflict: boolean;
+  confidence: number;
+  rationale: string;
+  judgeModel: string;
+}
+
+export type ConflictJudge = (source: NodeSnapshot, target: NodeSnapshot, similarity: number) => Promise<ConflictJudgment>;
+
+export interface ConflictProposal {
+  id: number;
+  pairKey: string;
+  sourceId: string;
+  sourceTitle: string;
+  sourcePath: string;
+  targetId: string;
+  targetTitle: string;
+  targetPath: string;
+  similarity: number;
+  confidence: number;
+  rationale: string;
+  judgeModel: string;
+  status: 'pending' | 'ratified' | 'rejected';
+  createdAt: string;
+  reviewedAt: string | null;
+  reviewedBy: string | null;
+}
+
+export function canonicalPairKey(a: string, b: string): string {
+  return a < b ? `${a}::${b}` : `${b}::${a}`;
+}
+
+const STOPWORDS = new Set([
+  'the', 'and', 'for', 'that', 'with', 'this', 'from', 'are', 'was', 'were', 'have', 'has',
+  'had', 'not', 'but', 'all', 'can', 'will', 'one', 'use', 'used', 'using', 'into', 'when',
+  'where', 'what', 'which', 'who', 'how', 'why', 'than', 'then', 'them', 'they', 'their',
+  'there', 'here', 'been', 'being', 'also', 'only', 'more', 'most', 'some', 'such', 'each',
+  'other', 'about', 'after', 'before', 'between', 'under', 'over', 'through', 'should',
+  'could', 'would', 'may', 'might', 'its', 'our', 'your', 'you', 'out', 'via', 'per', 'new',
+  'note', 'notes', 'file', 'files', 'md', 'http', 'https', 'www', 'com', 'org', 'true', 'false',
+]);
+
+function tokenize(text: string): string[] {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, ' ')
+    .split(/\s+/)
+    .filter((t) => t.length >= 3 && !STOPWORDS.has(t));
+}
+
+function readNodeExcerpt(filePath: string, maxChars = 2500): string {
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    // Strip frontmatter if present
+    const stripped = raw.startsWith('---') ? raw.replace(/^---[\s\S]*?---\s*/, '') : raw;
+    return stripped.slice(0, maxChars);
+  } catch {
+    return '';
+  }
+}
+
+function dotFloat32(a: Float32Array, b: Float32Array): number {
+  const len = Math.min(a.length, b.length);
+  let sum = 0;
+  for (let i = 0; i < len; i++) sum += a[i] * b[i];
+  return sum;
+}
+
+function normalizeFloat32(v: Float32Array): Float32Array {
+  let normSq = 0;
+  for (let i = 0; i < v.length; i++) normSq += v[i] * v[i];
+  const norm = Math.sqrt(normSq);
+  if (norm === 0) return v;
+  const out = new Float32Array(v.length);
+  for (let i = 0; i < v.length; i++) out[i] = v[i] / norm;
+  return out;
+}
+
+/**
+ * Default similarity pair provider:
+ * 1) Uses QMD's sqlite-vec embeddings (`vectors_by_collection`) when available for the space;
+ * 2) Falls back to legacy `embeddings` table in `knowledge.db` if populated;
+ * 3) Falls back to token Jaccard over note titles + bodies.
+ */
+export const defaultCandidatePairProvider: CandidatePairProvider = async (db, opts) => {
+  const nodes = db
+    .prepare(
+      'SELECT id, path, title FROM graph_nodes WHERE is_stub = 0 AND word_count >= 25 ORDER BY word_count DESC LIMIT 400',
+    )
+    .all() as Array<{ id: string; path: string; title: string }>;
+
+  if (nodes.length < 2) return [];
+
+  const pathToNodeId = new Map<string, string>();
+  for (const n of nodes) pathToNodeId.set(n.path, n.id);
+
+  // Attempt 1: QMD sqlite-vec vectors (seq=0 lead chunk per active doc)
+  const vectors: Array<{ nodeId: string; vec: Float32Array }> = [];
+  if (opts.spaceDir) {
+    const qmdPath = getSpaceQmdDbPath(opts.spaceDir);
+    if (fs.existsSync(qmdPath)) {
+      let qmdDb: Database.Database | null = null;
+      try {
+        const sqliteVec = await import('sqlite-vec');
+        qmdDb = new Database(qmdPath, { readonly: true });
+        sqliteVec.load(qmdDb);
+        const rows = qmdDb
+          .prepare(`
+            SELECT d.path AS rel_path, v.embedding AS emb
+            FROM documents d
+            JOIN vector_rows vr ON vr.hash = d.hash AND vr.seq = 0
+            JOIN vectors_by_collection v ON v.rowid = vr.id
+            WHERE d.active = 1
+          `)
+          .all() as Array<{ rel_path: string; emb: Buffer }>;
+        for (const r of rows) {
+          const full1 = path.join(opts.spaceDir, '3-knowledge', r.rel_path);
+          const full2 = path.join(opts.spaceDir, r.rel_path);
+          const nodeId = pathToNodeId.get(full1) ?? pathToNodeId.get(full2);
+          if (!nodeId || !r.emb) continue;
+          const ab = r.emb.buffer.slice(r.emb.byteOffset, r.emb.byteOffset + r.emb.byteLength);
+          vectors.push({ nodeId, vec: normalizeFloat32(new Float32Array(ab)) });
+        }
+      } catch {
+        // Fall through to legacy/lexical providers
+      } finally {
+        qmdDb?.close();
+      }
+    }
+  }
+
+  // Attempt 2: legacy knowledge.db `embeddings` table
+  if (vectors.length < 2) {
+    try {
+      const hasLegacy = db
+        .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='embeddings'")
+        .get();
+      if (hasLegacy) {
+        const rows = db
+          .prepare(`
+            SELECT f.path, e.embedding
+            FROM embeddings e
+            JOIN files f ON f.id = e.file_id
+            LIMIT 400
+          `)
+          .all() as Array<{ path: string; embedding: Buffer }>;
+        for (const r of rows) {
+          const nodeId = pathToNodeId.get(r.path);
+          if (!nodeId || !r.embedding) continue;
+          const ab = r.embedding.buffer.slice(
+            r.embedding.byteOffset,
+            r.embedding.byteOffset + r.embedding.byteLength,
+          );
+          vectors.push({ nodeId, vec: normalizeFloat32(new Float32Array(ab)) });
+        }
+      }
+    } catch {
+      // Ignore if legacy schema absent
+    }
+  }
+
+  const pairs: CandidatePair[] = [];
+
+  if (vectors.length >= 2) {
+    const dedup = new Map<string, Float32Array>();
+    for (const v of vectors) {
+      if (!dedup.has(v.nodeId)) dedup.set(v.nodeId, v.vec);
+    }
+    const items = Array.from(dedup.entries());
+    for (let i = 0; i < items.length; i++) {
+      for (let j = i + 1; j < items.length; j++) {
+        const sim = dotFloat32(items[i][1], items[j][1]);
+        if (sim >= opts.minSimilarity && sim < 0.995) {
+          pairs.push({
+            sourceId: items[i][0],
+            targetId: items[j][0],
+            similarity: Number(sim.toFixed(4)),
+          });
+        }
+      }
+    }
+  } else {
+    // Attempt 3: lightweight token Jaccard fallback
+    const tokenSets = nodes.map((n) => ({
+      id: n.id,
+      tokens: new Set(tokenize(`${n.title} ${readNodeExcerpt(n.path, 800)}`)),
+    }));
+    for (let i = 0; i < tokenSets.length; i++) {
+      const a = tokenSets[i];
+      if (a.tokens.size < 4) continue;
+      for (let j = i + 1; j < tokenSets.length; j++) {
+        const b = tokenSets[j];
+        if (b.tokens.size < 4) continue;
+        let inter = 0;
+        for (const t of a.tokens) if (b.tokens.has(t)) inter++;
+        const union = a.tokens.size + b.tokens.size - inter;
+        const jaccard = union > 0 ? inter / union : 0;
+        if (jaccard >= opts.minSimilarity && jaccard < 0.98) {
+          pairs.push({
+            sourceId: a.id,
+            targetId: b.id,
+            similarity: Number(jaccard.toFixed(4)),
+          });
+        }
+      }
+    }
+  }
+
+  pairs.sort((a, b) => b.similarity - a.similarity);
+  return pairs.slice(0, opts.maxPairs);
+};
+
+const NEGATIVE_DIRECTIVES = [
+  /\bnever\b/i,
+  /\bmust not\b/i,
+  /\bdo not\b/i,
+  /\bdon't\b/i,
+  /\bforbid(?:s|den)?\b/i,
+  /\bprohibit(?:s|ed)?\b/i,
+  /\bdeprecated\b/i,
+  /\bavoid\b/i,
+  /\bwithout\b/i,
+  /\bno longer\b/i,
+];
+
+const POSITIVE_DIRECTIVES = [
+  /\balways\b/i,
+  /\bmust\b(?!\s+not)/i,
+  /\brequire(?:s|d)?\b/i,
+  /\bmandate(?:s|d)?\b/i,
+  /\bdirectly\b/i,
+  /\bshould\b(?!\s+not)/i,
+  /\benforce(?:s|d)?\b/i,
+];
+
+function extractDirectiveSentence(text: string, patterns: RegExp[]): string | null {
+  const sentences = text.split(/(?<=[.!?])\s+|\n+/);
+  for (const s of sentences) {
+    const trimmed = s.trim();
+    if (trimmed.length < 18 || trimmed.length > 260) continue;
+    if (trimmed.startsWith('#') || trimmed.startsWith('```') || trimmed.startsWith('|')) continue;
+    if (patterns.some((re) => re.test(trimmed))) return trimmed;
+  }
+  return null;
+}
+
+/**
+ * Deterministic local tension heuristic judge (zero API cost).
+ * Flags pairs with high topical similarity + opposing normative polarity on shared concepts.
+ * Callers can pass an LLM judge callback via `opts.judge` for frontier-model evaluation.
+ */
+export const defaultHeuristicConflictJudge: ConflictJudge = async (source, target, similarity) => {
+  const srcTokens = new Set(tokenize(`${source.title} ${source.content}`));
+  const tgtTokens = new Set(tokenize(`${target.title} ${target.content}`));
+  const shared: string[] = [];
+  for (const t of srcTokens) {
+    if (tgtTokens.has(t)) shared.push(t);
+  }
+
+  const srcNeg = extractDirectiveSentence(source.content, NEGATIVE_DIRECTIVES);
+  const srcPos = extractDirectiveSentence(source.content, POSITIVE_DIRECTIVES);
+  const tgtNeg = extractDirectiveSentence(target.content, NEGATIVE_DIRECTIVES);
+  const tgtPos = extractDirectiveSentence(target.content, POSITIVE_DIRECTIVES);
+
+  const hasOpposingPolarity = Boolean((srcNeg && tgtPos) || (tgtNeg && srcPos));
+  if (!hasOpposingPolarity || shared.length < 3) {
+    return {
+      isConflict: false,
+      confidence: 0,
+      rationale: 'No opposing normative directives detected on shared topic terms.',
+      judgeModel: 'heuristic-polarity-v1',
+    };
+  }
+
+  const sampleTerms = shared.slice(0, 5).join(', ');
+  const excerptA = (srcNeg ?? srcPos ?? '').slice(0, 120);
+  const excerptB = (tgtPos ?? tgtNeg ?? '').slice(0, 120);
+  const confidence = Number(Math.min(0.85, 0.45 + similarity * 0.4).toFixed(3));
+
+  return {
+    isConflict: true,
+    confidence,
+    rationale: `Potential tension on [${sampleTerms}]: "${excerptA}" vs "${excerptB}"`,
+    judgeModel: 'heuristic-polarity-v1',
+  };
+};
+
+export interface ProposeConflictsOptions {
+  spaceDir?: string;
+  pairProvider?: CandidatePairProvider;
+  judge?: ConflictJudge;
+  minSimilarity?: number;
+  minConfidence?: number;
+  maxPairsToJudge?: number;
+  limit?: number;
+}
+
+/**
+ * Discover candidate `conflicts_with` edges and stage them as `status = 'pending'` proposals.
+ * HARD BOUNDARY: Never writes to `edges` and never mutates any markdown file.
+ */
+export async function proposeConflicts(
+  db: Database.Database,
+  opts: ProposeConflictsOptions = {},
+): Promise<ConflictProposal[]> {
+  ensureGraphSchema(db);
+  const minSimilarity = opts.minSimilarity ?? 0.72;
+  const minConfidence = opts.minConfidence ?? 0.5;
+  const limit = opts.limit ?? 10;
+  const maxPairs = opts.maxPairsToJudge ?? Math.max(limit * 5, 25);
+  const provider = opts.pairProvider ?? defaultCandidatePairProvider;
+  const judge = opts.judge ?? defaultHeuristicConflictJudge;
+
+  const candidatePairs = await provider(db, {
+    minSimilarity,
+    maxPairs,
+    spaceDir: opts.spaceDir,
+  });
+
+  // Skip pairs that already have an asserted conflicts_with edge or any prior proposal
+  const existingConflictKeys = new Set<string>();
+  const conflictRows = db
+    .prepare(
+      "SELECT source_id, target_id FROM edges WHERE edge_type = 'conflicts_with' AND target_id IS NOT NULL",
+    )
+    .all() as Array<{ source_id: string; target_id: string }>;
+  for (const r of conflictRows) {
+    existingConflictKeys.add(canonicalPairKey(r.source_id, r.target_id));
+  }
+
+  const existingProposalKeys = new Set<string>(
+    (db.prepare('SELECT pair_key FROM conflict_proposals').all() as Array<{ pair_key: string }>).map(
+      (r) => r.pair_key,
+    ),
+  );
+
+  const nodeStmt = db.prepare(
+    'SELECT id, title, path, rel_path FROM graph_nodes WHERE id = ? LIMIT 1',
+  );
+  const insertStmt = db.prepare(`
+    INSERT INTO conflict_proposals (
+      pair_key, source_id, target_id, similarity, confidence, rationale, judge_model, status, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+  `);
+
+  const created: ConflictProposal[] = [];
+  const now = new Date().toISOString();
+
+  for (const pair of candidatePairs) {
+    if (created.length >= limit) break;
+    if (pair.sourceId === pair.targetId) continue;
+    if (pair.similarity < minSimilarity) continue;
+
+    const pairKey = canonicalPairKey(pair.sourceId, pair.targetId);
+    if (existingConflictKeys.has(pairKey) || existingProposalKeys.has(pairKey)) continue;
+
+    const srcRow = nodeStmt.get(pair.sourceId) as
+      | { id: string; title: string; path: string; rel_path: string }
+      | undefined;
+    const tgtRow = nodeStmt.get(pair.targetId) as
+      | { id: string; title: string; path: string; rel_path: string }
+      | undefined;
+    if (!srcRow || !tgtRow) continue;
+
+    const srcSnap: NodeSnapshot = {
+      id: srcRow.id,
+      title: srcRow.title,
+      path: srcRow.path,
+      relPath: srcRow.rel_path,
+      content: readNodeExcerpt(srcRow.path),
+    };
+    const tgtSnap: NodeSnapshot = {
+      id: tgtRow.id,
+      title: tgtRow.title,
+      path: tgtRow.path,
+      relPath: tgtRow.rel_path,
+      content: readNodeExcerpt(tgtRow.path),
+    };
+
+    const verdict = await judge(srcSnap, tgtSnap, pair.similarity);
+    if (!verdict.isConflict || verdict.confidence < minConfidence) continue;
+
+    const info = insertStmt.run(
+      pairKey,
+      srcRow.id,
+      tgtRow.id,
+      pair.similarity,
+      verdict.confidence,
+      verdict.rationale,
+      verdict.judgeModel,
+      now,
+    );
+    existingProposalKeys.add(pairKey);
+
+    created.push({
+      id: Number(info.lastInsertRowid),
+      pairKey,
+      sourceId: srcRow.id,
+      sourceTitle: srcRow.title,
+      sourcePath: srcRow.path,
+      targetId: tgtRow.id,
+      targetTitle: tgtRow.title,
+      targetPath: tgtRow.path,
+      similarity: pair.similarity,
+      confidence: verdict.confidence,
+      rationale: verdict.rationale,
+      judgeModel: verdict.judgeModel,
+      status: 'pending',
+      createdAt: now,
+      reviewedAt: null,
+      reviewedBy: null,
+    });
+  }
+
+  return created;
+}
+
+export function listConflictProposals(
+  db: Database.Database,
+  opts: { status?: 'pending' | 'ratified' | 'rejected' | 'all'; limit?: number } = {},
+): ConflictProposal[] {
+  ensureGraphSchema(db);
+  const status = opts.status ?? 'pending';
+  const limit = opts.limit ?? 50;
+  const whereSql = status === 'all' ? '' : 'WHERE cp.status = ?';
+  const sql = `
+    SELECT cp.*,
+           s.title AS source_title, s.path AS source_path,
+           t.title AS target_title, t.path AS target_path
+    FROM conflict_proposals cp
+    JOIN graph_nodes s ON cp.source_id = s.id
+    JOIN graph_nodes t ON cp.target_id = t.id
+    ${whereSql}
+    ORDER BY cp.confidence DESC, cp.created_at DESC
+    LIMIT ?
+  `;
+  const rows = (status === 'all'
+    ? db.prepare(sql).all(limit)
+    : db.prepare(sql).all(status, limit)) as Array<{
+    id: number;
+    pair_key: string;
+    source_id: string;
+    source_title: string;
+    source_path: string;
+    target_id: string;
+    target_title: string;
+    target_path: string;
+    similarity: number;
+    confidence: number;
+    rationale: string;
+    judge_model: string;
+    status: 'pending' | 'ratified' | 'rejected';
+    created_at: string;
+    reviewed_at: string | null;
+    reviewed_by: string | null;
+  }>;
+
+  return rows.map((r) => ({
+    id: r.id,
+    pairKey: r.pair_key,
+    sourceId: r.source_id,
+    sourceTitle: r.source_title,
+    sourcePath: r.source_path,
+    targetId: r.target_id,
+    targetTitle: r.target_title,
+    targetPath: r.target_path,
+    similarity: r.similarity,
+    confidence: r.confidence,
+    rationale: r.rationale,
+    judgeModel: r.judge_model,
+    status: r.status,
+    createdAt: r.created_at,
+    reviewedAt: r.reviewed_at,
+    reviewedBy: r.reviewed_by,
+  }));
+}
+
+export interface RatifyProposalOptions {
+  proposalId: number;
+  decision: 'ratify' | 'reject';
+  humanConfirmed: boolean;
+  rationaleOverride?: string;
+  reviewedBy?: string;
+}
+
+export interface RatifyProposalResult {
+  proposalId: number;
+  status: 'ratified' | 'rejected';
+  writtenToFile: string | null;
+  edgeInserted: boolean;
+  rationale: string;
+}
+
+/**
+ * Human ratification gate for candidate conflict proposals.
+ * Structurally refuses any call where `humanConfirmed !== true`.
+ * On `ratify`, writes the typed edge to the source markdown file (DIP-0004: files are source of truth)
+ * and inserts the resolved edge into SQLite `edges`.
+ */
+export function ratifyConflictProposal(
+  db: Database.Database,
+  opts: RatifyProposalOptions,
+): RatifyProposalResult {
+  if (opts.humanConfirmed !== true) {
+    throw new HumanConfirmationRequiredError();
+  }
+  ensureGraphSchema(db);
+
+  const row = db
+    .prepare(`
+      SELECT cp.*,
+             s.title AS source_title, s.path AS source_path,
+             t.title AS target_title, t.path AS target_path
+      FROM conflict_proposals cp
+      JOIN graph_nodes s ON cp.source_id = s.id
+      JOIN graph_nodes t ON cp.target_id = t.id
+      WHERE cp.id = ?
+      LIMIT 1
+    `)
+    .get(opts.proposalId) as
+    | {
+        id: number;
+        source_id: string;
+        target_id: string;
+        source_title: string;
+        source_path: string;
+        target_title: string;
+        target_path: string;
+        rationale: string;
+        status: string;
+      }
+    | undefined;
+
+  if (!row) {
+    throw new Error(`Conflict proposal #${opts.proposalId} not found.`);
+  }
+
+  const now = new Date().toISOString();
+  const reviewer = opts.reviewedBy ?? 'owner';
+  const finalRationale = (opts.rationaleOverride?.trim() || row.rationale).replace(/\s+/g, ' ');
+
+  if (opts.decision === 'reject') {
+    db.prepare(
+      "UPDATE conflict_proposals SET status = 'rejected', reviewed_at = ?, reviewed_by = ? WHERE id = ?",
+    ).run(now, reviewer, row.id);
+    return {
+      proposalId: row.id,
+      status: 'rejected',
+      writtenToFile: null,
+      edgeInserted: false,
+      rationale: finalRationale,
+    };
+  }
+
+  // Ratify: append to source markdown file FIRST (DIP-0004: files are source of truth)
+  const edgeLine = `conflicts_with: [[${row.target_title}]] — ${finalRationale}`;
+  const currentContent = fs.readFileSync(row.source_path, 'utf8');
+  if (!currentContent.includes(`conflicts_with: [[${row.target_title}]]`)) {
+    const sep = currentContent.endsWith('\n') ? '' : '\n';
+    fs.writeFileSync(row.source_path, `${currentContent}${sep}\n${edgeLine}\n`, 'utf8');
+  }
+
+  const tx = db.transaction(() => {
+    db.prepare(
+      "UPDATE conflict_proposals SET status = 'ratified', rationale = ?, reviewed_at = ?, reviewed_by = ? WHERE id = ?",
+    ).run(finalRationale, now, reviewer, row.id);
+
+    const existingEdge = db
+      .prepare(
+        "SELECT id FROM edges WHERE source_id = ? AND target_id = ? AND edge_type = 'conflicts_with' LIMIT 1",
+      )
+      .get(row.source_id, row.target_id) as { id: number } | undefined;
+
+    if (!existingEdge) {
+      db.prepare(`
+        INSERT INTO edges (
+          source_id, target_id, target_raw, edge_type, syntax, rationale,
+          valid_from, is_cross_space, resolved, compiled_at
+        ) VALUES (?, ?, ?, 'conflicts_with', 'inline-typed', ?, ?, 0, 1, ?)
+      `).run(
+        row.source_id,
+        row.target_id,
+        row.target_title,
+        finalRationale,
+        now.slice(0, 10),
+        now,
+      );
+    }
+  });
+  tx();
+
+  return {
+    proposalId: row.id,
+    status: 'ratified',
+    writtenToFile: row.source_path,
+    edgeInserted: true,
+    rationale: finalRationale,
+  };
+}
