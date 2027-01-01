@@ -54,12 +54,17 @@ function openGraphDb(info, engine, { readonly = true } = {}) {
     return null
   }
   const db = new Database(info.dbPath, { readonly })
-  db.pragma('busy_timeout = 5000')
-  if (!readonly) {
-    db.pragma('foreign_keys = ON')
-    engine.ensureGraphSchema(db)
+  try {
+    db.pragma('busy_timeout = 5000')
+    if (!readonly) {
+      db.pragma('foreign_keys = ON')
+      engine.ensureGraphSchema(db)
+    }
+    return db
+  } catch (err) {
+    db.close()
+    throw err
   }
-  return db
 }
 
 function hasCompiledGraph(db, engine) {

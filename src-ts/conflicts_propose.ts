@@ -10,7 +10,7 @@ import {
   upsertConflictReview,
   writeFileAtomic,
 } from './schema.js';
-import { getSpaceQmdDbPath } from './qmd.js';
+import { getSpaceQmdDbPath, resolveQmdCollections } from './qmd.js';
 
 export class HumanConfirmationRequiredError extends Error {
   constructor(message = 'Conflict ratification requires explicit humanConfirmed: true — conflicts are never auto-asserted.') {
@@ -162,19 +162,24 @@ export const defaultCandidatePairProvider: CandidatePairProvider = async (db, op
         const sqliteVec = await import('sqlite-vec');
         qmdDb = new Database(qmdPath, { readonly: true });
         sqliteVec.load(qmdDb);
+        const collections = resolveQmdCollections(opts.spaceDir);
         const rows = qmdDb
           .prepare(`
-            SELECT d.path AS rel_path, v.embedding AS emb
+            SELECT d.collection AS collection, d.path AS rel_path, v.embedding AS emb
             FROM documents d
             JOIN vector_rows vr ON vr.hash = d.hash AND vr.seq = 0
             JOIN vectors_by_collection v ON v.rowid = vr.id
             WHERE d.active = 1
           `)
-          .all() as Array<{ rel_path: string; emb: Buffer }>;
+          .all() as Array<{ collection: string; rel_path: string; emb: Buffer }>;
         for (const r of rows) {
-          const full1 = path.join(opts.spaceDir, '3-knowledge', r.rel_path);
-          const full2 = path.join(opts.spaceDir, r.rel_path);
-          const nodeId = pathToNodeId.get(full1) ?? pathToNodeId.get(full2);
+          const colRoot = collections[r.collection]?.path;
+          let nodeId: string | undefined;
+          if (colRoot) {
+            nodeId = pathToNodeId.get(path.join(colRoot, r.rel_path));
+          } else {
+            nodeId = pathToNodeId.get(path.join(opts.spaceDir, r.rel_path));
+          }
           if (!nodeId || !r.emb) continue;
           const ab = r.emb.buffer.slice(r.emb.byteOffset, r.emb.byteOffset + r.emb.byteLength);
           vectors.push({ nodeId, vec: normalizeFloat32(new Float32Array(ab)) });
@@ -533,11 +538,26 @@ export async function proposeConflicts(
     existingConflictKeys.add(canonicalPairKey(r.source_id, r.target_id));
   }
 
-  const existingProposalKeys = new Set<string>(
-    (db.prepare('SELECT pair_key FROM conflict_proposals').all() as Array<{ pair_key: string }>).map(
-      (r) => r.pair_key,
-    ),
-  );
+  const existingProposals = new Map<
+    string,
+    { id: number; status: string; source_sha1: string | null; target_sha1: string | null }
+  >();
+  for (const r of db
+    .prepare('SELECT id, pair_key, status, source_sha1, target_sha1 FROM conflict_proposals')
+    .all() as Array<{
+    id: number;
+    pair_key: string;
+    status: string;
+    source_sha1: string | null;
+    target_sha1: string | null;
+  }>) {
+    existingProposals.set(r.pair_key, {
+      id: r.id,
+      status: r.status,
+      source_sha1: r.source_sha1,
+      target_sha1: r.target_sha1,
+    });
+  }
 
   const nodeStmt = db.prepare(
     'SELECT id, title, path, rel_path, content_sha1 FROM graph_nodes WHERE id = ? LIMIT 1',
@@ -547,6 +567,12 @@ export async function proposeConflicts(
       pair_key, source_id, target_id, source_sha1, target_sha1,
       similarity, confidence, rationale, judge_model, status, created_at
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+  `);
+  const refreshStmt = db.prepare(`
+    UPDATE conflict_proposals
+    SET source_id = ?, target_id = ?, source_sha1 = ?, target_sha1 = ?,
+        similarity = ?, confidence = ?, rationale = ?, judge_model = ?, created_at = ?
+    WHERE id = ? AND status = 'pending'
   `);
 
   const created: ConflictProposal[] = [];
@@ -558,7 +584,7 @@ export async function proposeConflicts(
     if (pair.similarity < minSimilarity) continue;
 
     const pairKey = canonicalPairKey(pair.sourceId, pair.targetId);
-    if (existingConflictKeys.has(pairKey) || existingProposalKeys.has(pairKey)) continue;
+    if (existingConflictKeys.has(pairKey)) continue;
 
     const srcRow = nodeStmt.get(pair.sourceId) as
       | { id: string; title: string; path: string; rel_path: string; content_sha1: string }
@@ -567,6 +593,17 @@ export async function proposeConflicts(
       | { id: string; title: string; path: string; rel_path: string; content_sha1: string }
       | undefined;
     if (!srcRow || !tgtRow) continue;
+
+    // Respect human decisions (`ratified`/`rejected`) and fresh `pending` proposals;
+    // allow refreshing stale `pending` proposals whose source or target SHA changed (New-M4).
+    const existingProp = existingProposals.get(pairKey);
+    if (existingProp) {
+      if (existingProp.status !== 'pending') continue;
+      const shasMatch =
+        existingProp.source_sha1 === srcRow.content_sha1 &&
+        existingProp.target_sha1 === tgtRow.content_sha1;
+      if (shasMatch) continue;
+    }
 
     const srcSnap: NodeSnapshot = {
       id: srcRow.id,
@@ -586,22 +623,47 @@ export async function proposeConflicts(
     const verdict = await judge(srcSnap, tgtSnap, pair.similarity);
     if (!verdict.isConflict || verdict.confidence < minConfidence) continue;
 
-    const info = insertStmt.run(
-      pairKey,
-      srcRow.id,
-      tgtRow.id,
-      srcRow.content_sha1,
-      tgtRow.content_sha1,
-      pair.similarity,
-      verdict.confidence,
-      verdict.rationale,
-      verdict.judgeModel,
-      now,
-    );
-    existingProposalKeys.add(pairKey);
+    let proposalId: number;
+    if (existingProp && existingProp.status === 'pending') {
+      const upd = refreshStmt.run(
+        srcRow.id,
+        tgtRow.id,
+        srcRow.content_sha1,
+        tgtRow.content_sha1,
+        pair.similarity,
+        verdict.confidence,
+        verdict.rationale,
+        verdict.judgeModel,
+        now,
+        existingProp.id,
+      );
+      if (upd.changes !== 1) continue;
+      proposalId = existingProp.id;
+    } else {
+      const info = insertStmt.run(
+        pairKey,
+        srcRow.id,
+        tgtRow.id,
+        srcRow.content_sha1,
+        tgtRow.content_sha1,
+        pair.similarity,
+        verdict.confidence,
+        verdict.rationale,
+        verdict.judgeModel,
+        now,
+      );
+      proposalId = Number(info.lastInsertRowid);
+    }
+
+    existingProposals.set(pairKey, {
+      id: proposalId,
+      status: 'pending',
+      source_sha1: srcRow.content_sha1,
+      target_sha1: tgtRow.content_sha1,
+    });
 
     created.push({
-      id: Number(info.lastInsertRowid),
+      id: proposalId,
       pairKey,
       sourceId: srcRow.id,
       sourceTitle: srcRow.title,
@@ -744,7 +806,7 @@ function upsertConflictInFrontmatter(
     if (emptyMatch) {
       body = content.slice(emptyMatch[0].length);
     } else if (fullMatch) {
-      const loaded = yaml.load(fullMatch[1]);
+      const loaded = yaml.load(fullMatch[1], { schema: yaml.CORE_SCHEMA });
       if (loaded && typeof loaded === 'object' && !Array.isArray(loaded)) {
         fm = loaded as Record<string, unknown>;
       }
@@ -804,62 +866,137 @@ export function ratifyConflictProposal(
   }
   ensureGraphSchema(db);
 
-  const row = db
-    .prepare(`
-      SELECT cp.*,
-             s.title AS source_title, s.path AS source_path, s.rel_path AS source_rel_path,
-             t.title AS target_title, t.path AS target_path, t.rel_path AS target_rel_path
-      FROM conflict_proposals cp
-      JOIN graph_nodes s ON cp.source_id = s.id
-      JOIN graph_nodes t ON cp.target_id = t.id
-      WHERE cp.id = ?
-      LIMIT 1
-    `)
-    .get(opts.proposalId) as
-    | {
-        id: number;
-        pair_key: string;
-        source_id: string;
-        target_id: string;
-        source_sha1: string | null;
-        target_sha1: string | null;
-        similarity: number;
-        confidence: number;
-        judge_model: string;
-        created_at: string;
-        source_title: string;
-        source_path: string;
-        source_rel_path: string;
-        target_title: string;
-        target_path: string;
-        target_rel_path: string;
-        rationale: string;
-        status: string;
+  const runSerialized = db.transaction((): RatifyProposalResult => {
+    const row = db
+      .prepare(`
+        SELECT cp.*,
+               s.title AS source_title, s.path AS source_path, s.rel_path AS source_rel_path,
+               t.title AS target_title, t.path AS target_path, t.rel_path AS target_rel_path
+        FROM conflict_proposals cp
+        JOIN graph_nodes s ON cp.source_id = s.id
+        JOIN graph_nodes t ON cp.target_id = t.id
+        WHERE cp.id = ?
+        LIMIT 1
+      `)
+      .get(opts.proposalId) as
+      | {
+          id: number;
+          pair_key: string;
+          source_id: string;
+          target_id: string;
+          source_sha1: string | null;
+          target_sha1: string | null;
+          similarity: number;
+          confidence: number;
+          judge_model: string;
+          created_at: string;
+          source_title: string;
+          source_path: string;
+          source_rel_path: string;
+          target_title: string;
+          target_path: string;
+          target_rel_path: string;
+          rationale: string;
+          status: string;
+        }
+      | undefined;
+
+    if (!row) {
+      throw new Error(`Conflict proposal #${opts.proposalId} not found.`);
+    }
+
+    // H4: Enforce legal state-machine transitions (`pending` -> `ratified` | `rejected` only) inside BEGIN IMMEDIATE
+    if (row.status !== 'pending') {
+      throw new InvalidProposalTransitionError(
+        `Invalid proposal transition: proposal #${row.id} is already '${row.status}' and cannot transition to '${opts.decision}'.`,
+      );
+    }
+
+    const now = new Date().toISOString();
+    const todayIso = localTodayIso();
+    const reviewer = (opts.reviewedBy ?? 'owner').trim() || 'owner';
+    const finalRationale = (opts.rationaleOverride?.trim() || row.rationale).replace(/\s+/g, ' ');
+    const spaceDir = opts.spaceDir ?? inferSpaceDir(row.source_path, row.source_rel_path);
+
+    if (opts.decision === 'reject') {
+      // New-H1 (DIP-0004): Persist authoritative review YAML BEFORE committing SQLite state so
+      // a filesystem failure leaves SQLite `'pending'` and retryable.
+      if (spaceDir) {
+        upsertConflictReview(spaceDir, {
+          pairKey: row.pair_key,
+          sourceId: row.source_id,
+          targetId: row.target_id,
+          sourceRelPath: row.source_rel_path,
+          targetRelPath: row.target_rel_path,
+          sourceSha1: row.source_sha1,
+          targetSha1: row.target_sha1,
+          status: 'rejected',
+          rationale: finalRationale,
+          similarity: row.similarity,
+          confidence: row.confidence,
+          judgeModel: row.judge_model,
+          createdAt: row.created_at,
+          reviewedAt: now,
+          reviewedBy: reviewer,
+        });
       }
-    | undefined;
 
-  if (!row) {
-    throw new Error(`Conflict proposal #${opts.proposalId} not found.`);
-  }
+      const upd = db
+        .prepare(
+          "UPDATE conflict_proposals SET status = 'rejected', reviewed_at = ?, reviewed_by = ? WHERE id = ? AND status = 'pending'",
+        )
+        .run(now, reviewer, row.id);
+      if (upd.changes !== 1) {
+        throw new InvalidProposalTransitionError(
+          `Concurrent transition detected on proposal #${row.id}.`,
+        );
+      }
 
-  // H4: Enforce legal state-machine transitions (`pending` -> `ratified` | `rejected` only)
-  if (row.status !== 'pending') {
-    throw new InvalidProposalTransitionError(
-      `Invalid proposal transition: proposal #${row.id} is already '${row.status}' and cannot transition to '${opts.decision}'.`,
-    );
-  }
+      return {
+        proposalId: row.id,
+        status: 'rejected',
+        writtenToFile: null,
+        edgeInserted: false,
+        rationale: finalRationale,
+      };
+    }
 
-  const now = new Date().toISOString();
-  const todayIso = localTodayIso();
-  const reviewer = (opts.reviewedBy ?? 'owner').trim() || 'owner';
-  const finalRationale = (opts.rationaleOverride?.trim() || row.rationale).replace(/\s+/g, ' ');
-  const spaceDir = opts.spaceDir ?? inferSpaceDir(row.source_path, row.source_rel_path);
+    // Ratify: verify BOTH source and target files exist and neither drifted since discovery (H4)
+    if (!fs.existsSync(row.source_path)) {
+      throw new Error(`Source markdown file no longer exists at ${row.source_path}; recompile space first.`);
+    }
+    if (!fs.existsSync(row.target_path)) {
+      throw new Error(`Target markdown file no longer exists at ${row.target_path}; recompile space first.`);
+    }
 
-  if (opts.decision === 'reject') {
-    db.prepare(
-      "UPDATE conflict_proposals SET status = 'rejected', reviewed_at = ?, reviewed_by = ? WHERE id = ?",
-    ).run(now, reviewer, row.id);
+    const currentContent = fs.readFileSync(row.source_path, 'utf8');
+    const targetContent = fs.readFileSync(row.target_path, 'utf8');
+    const liveSourceSha1 = sha1(currentContent);
+    const liveTargetSha1 = sha1(targetContent);
 
+    if (!opts.forceStale) {
+      if (!row.source_sha1 || liveSourceSha1 !== row.source_sha1) {
+        throw new Error(
+          `Source note '${row.source_rel_path}' was modified (or lacks a snapshot hash) since proposal #${row.id} was created (stale content hash). Re-run compile + proposeConflicts before ratifying.`,
+        );
+      }
+      if (!row.target_sha1 || liveTargetSha1 !== row.target_sha1) {
+        throw new Error(
+          `Target note '${row.target_rel_path}' was modified (or lacks a snapshot hash) since proposal #${row.id} was created (stale content hash). Re-run compile + proposeConflicts before ratifying.`,
+        );
+      }
+    }
+
+    // Unambiguous target identity via target's space-relative path (immune to duplicate titles / unclosed fences)
+    const targetIdentifier = row.target_rel_path;
+    const { updated, changed } = upsertConflictInFrontmatter(currentContent, {
+      target: targetIdentifier,
+      rationale: finalRationale,
+      validFrom: todayIso,
+    });
+
+    // New-H1: Persist authoritative review YAML and source markdown BEFORE committing SQLite so
+    // any write failure rolls back SQLite cleanly and keeps the proposal retryable.
     if (spaceDir) {
       upsertConflictReview(spaceDir, {
         pairKey: row.pair_key,
@@ -867,9 +1004,9 @@ export function ratifyConflictProposal(
         targetId: row.target_id,
         sourceRelPath: row.source_rel_path,
         targetRelPath: row.target_rel_path,
-        sourceSha1: row.source_sha1,
-        targetSha1: row.target_sha1,
-        status: 'rejected',
+        sourceSha1: sha1(updated),
+        targetSha1: liveTargetSha1,
+        status: 'ratified',
         rationale: finalRationale,
         similarity: row.similarity,
         confidence: row.confidence,
@@ -880,56 +1017,33 @@ export function ratifyConflictProposal(
       });
     }
 
-    return {
-      proposalId: row.id,
-      status: 'rejected',
-      writtenToFile: null,
-      edgeInserted: false,
-      rationale: finalRationale,
-    };
-  }
+    let writtenToFile: string | null = null;
+    if (changed) {
+      writeFileAtomic(row.source_path, updated);
+      writtenToFile = row.source_path;
+    }
 
-  // Ratify: verify source file exists and has not drifted since discovery
-  if (!fs.existsSync(row.source_path)) {
-    throw new Error(`Source markdown file no longer exists at ${row.source_path}; recompile space first.`);
-  }
-  const currentContent = fs.readFileSync(row.source_path, 'utf8');
-  if (row.source_sha1 && !opts.forceStale) {
-    const liveSha1 = sha1(currentContent);
-    if (liveSha1 !== row.source_sha1) {
-      throw new Error(
-        `Source note '${row.source_rel_path}' was modified since proposal #${row.id} was created (stale content hash). Re-run compile + proposeConflicts before ratifying.`,
+    const upd = db
+      .prepare(
+        "UPDATE conflict_proposals SET status = 'ratified', rationale = ?, reviewed_at = ?, reviewed_by = ? WHERE id = ? AND status = 'pending'",
+      )
+      .run(finalRationale, now, reviewer, row.id);
+    if (upd.changes !== 1) {
+      throw new InvalidProposalTransitionError(
+        `Concurrent transition detected on proposal #${row.id}.`,
       );
     }
-  }
 
-  // Unambiguous target identity via target's space-relative path (immune to duplicate titles / unclosed fences)
-  const targetIdentifier = row.target_rel_path;
-  const { updated, changed } = upsertConflictInFrontmatter(currentContent, {
-    target: targetIdentifier,
-    rationale: finalRationale,
-    validFrom: todayIso,
-  });
-
-  let writtenToFile: string | null = null;
-  if (changed) {
-    writeFileAtomic(row.source_path, updated);
-    writtenToFile = row.source_path;
-  }
-
-  let edgeInserted = false;
-  const edgeKey = computeEdgeKey({
-    sourceId: row.source_id,
-    targetRaw: targetIdentifier,
-    edgeType: 'conflicts_with',
-    validFrom: todayIso,
-    validUntil: null,
-  });
-
-  const tx = db.transaction(() => {
-    db.prepare(
-      "UPDATE conflict_proposals SET status = 'ratified', rationale = ?, reviewed_at = ?, reviewed_by = ? WHERE id = ?",
-    ).run(finalRationale, now, reviewer, row.id);
+    let edgeInserted = false;
+    const edgeKey = computeEdgeKey({
+      sourceId: row.source_id,
+      targetId: row.target_id,
+      targetRaw: targetIdentifier,
+      edgeType: 'conflicts_with',
+      syntax: 'frontmatter',
+      validFrom: todayIso,
+      validUntil: null,
+    });
 
     const existingEdge = db
       .prepare(
@@ -954,34 +1068,15 @@ export function ratifyConflictProposal(
       );
       edgeInserted = true;
     }
-  });
-  tx();
 
-  if (spaceDir) {
-    upsertConflictReview(spaceDir, {
-      pairKey: row.pair_key,
-      sourceId: row.source_id,
-      targetId: row.target_id,
-      sourceRelPath: row.source_rel_path,
-      targetRelPath: row.target_rel_path,
-      sourceSha1: sha1(updated),
-      targetSha1: row.target_sha1,
+    return {
+      proposalId: row.id,
       status: 'ratified',
+      writtenToFile,
+      edgeInserted,
       rationale: finalRationale,
-      similarity: row.similarity,
-      confidence: row.confidence,
-      judgeModel: row.judge_model,
-      createdAt: row.created_at,
-      reviewedAt: now,
-      reviewedBy: reviewer,
-    });
-  }
+    };
+  });
 
-  return {
-    proposalId: row.id,
-    status: 'ratified',
-    writtenToFile,
-    edgeInserted,
-    rationale: finalRationale,
-  };
+  return runSerialized.immediate();
 }

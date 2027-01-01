@@ -4,6 +4,7 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import {
   computeEdgeKey,
+  DEFAULT_SCAN_SUBDIRS,
   discoverSpaces,
   ensureGraphSchema,
   loadConflictReviews,
@@ -37,8 +38,22 @@ export interface CompileSummary {
   elapsedMs: number;
 }
 
-function walkMarkdown(dir: string, out: string[], errors: string[]): void {
-  if (!fs.existsSync(dir)) return;
+function walkMarkdown(dir: string, out: string[], errors: string[], requiredRoot = false): void {
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(dir);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT' && !requiredRoot) return;
+    errors.push(`Scan root unavailable ${dir}: ${err instanceof Error ? err.message : String(err)}`);
+    return;
+  }
+  if (!stat.isDirectory()) {
+    if (requiredRoot) {
+      errors.push(`Scan root is not a directory: ${dir}`);
+    }
+    return;
+  }
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -86,15 +101,15 @@ export function compileSpace(opts: CompileOptions): CompileSummary {
   const dbPath = opts.dbPath ?? info?.dbPath ?? path.join(spaceDir, '.datacore', 'knowledge.db');
   const graphJsonPath =
     opts.graphJsonPath ?? info?.graphJsonPath ?? path.join(spaceDir, '.datacore', 'graph.json');
-  const scanPaths =
-    opts.scanPaths ??
-    info?.scanPaths ??
-    [path.join(spaceDir, '3-knowledge')].filter((p) => fs.existsSync(p));
+  const hasExplicitScanPaths = Array.isArray(opts.scanPaths) && opts.scanPaths.length > 0;
+  const scanPaths = hasExplicitScanPaths
+    ? opts.scanPaths!
+    : DEFAULT_SCAN_SUBDIRS.map((sub) => path.join(spaceDir, sub));
 
   const mdFiles: string[] = [];
   const scanErrors: string[] = [];
   for (const sp of scanPaths) {
-    walkMarkdown(sp, mdFiles, scanErrors);
+    walkMarkdown(sp, mdFiles, scanErrors, hasExplicitScanPaths);
   }
   mdFiles.sort();
 
@@ -271,8 +286,10 @@ export function compileSpace(opts: CompileOptions): CompileSummary {
           const resolved = targetId !== null;
           const edgeKey = computeEdgeKey({
             sourceId: id,
+            targetId,
             targetRaw: edge.target,
             edgeType: edge.type,
+            syntax: edge.syntax,
             validFrom: edge.validFrom,
             validUntil: edge.validUntil,
           });
@@ -330,8 +347,10 @@ export function compileSpace(opts: CompileOptions): CompileSummary {
             ? scannedByRelPath.get(rev.targetRelPath)
             : undefined;
         if (!srcId || !tgtId) continue;
+        // Recompute canonical pairKey from remapped node IDs so space renames never leave obsolete pair_keys
+        const remappedPairKey = [srcId, tgtId].sort().join('::');
         upsertReviewStmt.run(
-          rev.pairKey,
+          remappedPairKey,
           srcId,
           tgtId,
           rev.sourceSha1 ?? null,

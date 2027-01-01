@@ -109,6 +109,26 @@ Mesh VPN connecting fleet hosts securely.
     expect(res.results[0].title).toBe('Egress Proxy');
     expect(res.results[0].nodeId).toBeNull();
 
+    // New-M8: Unicode & CJK queries survive FTS5 sanitization
+    db.prepare('INSERT INTO files (rowid, id, path, title) VALUES (2, ?, ?, ?)').run(
+      'f2',
+      path.join(spaceDir, '3-knowledge', 'zettel', 'unicode.md'),
+      '知识 Note',
+    );
+    db.prepare('INSERT INTO files_fts (rowid, title, content) VALUES (2, ?, ?)').run(
+      '知识 Note',
+      'človek and 知识 graph semantics',
+    );
+    const uniRes = await hybridSearch({
+      query: '知识',
+      db,
+      spaceDir,
+      limit: 5,
+    });
+    expect(uniRes.engine).toBe('fts5-fallback');
+    expect(uniRes.results.length).toBe(1);
+    expect(uniRes.results[0].title).toBe('知识 Note');
+
     db.close();
     fs.rmSync(root, { recursive: true, force: true });
   });

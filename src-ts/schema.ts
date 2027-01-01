@@ -101,11 +101,15 @@ export function computeEdgeKey(input: {
   sourceId: string;
   targetRaw: string;
   edgeType: string;
+  targetId?: string | null;
+  syntax?: string | null;
   validFrom?: string | null;
   validUntil?: string | null;
 }): string {
   const payload = [
     input.sourceId,
+    (input.syntax ?? '').trim().toLowerCase(),
+    (input.targetId ?? '').trim(),
     input.targetRaw.trim().toLowerCase(),
     input.edgeType.trim().toLowerCase(),
     normalizeIsoDate(input.validFrom) ?? '',
@@ -183,29 +187,58 @@ export function getConflictReviewsPath(spaceDir: string): string {
 export function loadConflictReviews(spaceDir: string): ConflictReviewRecord[] {
   const filePath = getConflictReviewsPath(spaceDir);
   if (!fs.existsSync(filePath)) return [];
+  const raw = fs.readFileSync(filePath, 'utf8');
+  if (!raw.trim()) return [];
+  let parsed: unknown;
   try {
-    const raw = fs.readFileSync(filePath, 'utf8');
-    const parsed = yaml.load(raw) as { reviews?: unknown } | null;
-    if (!parsed || !Array.isArray(parsed.reviews)) return [];
-    return parsed.reviews.filter(
-      (r): r is ConflictReviewRecord =>
-        Boolean(r) &&
-        typeof r === 'object' &&
-        typeof (r as ConflictReviewRecord).pairKey === 'string' &&
-        typeof (r as ConflictReviewRecord).sourceId === 'string' &&
-        typeof (r as ConflictReviewRecord).targetId === 'string' &&
-        ((r as ConflictReviewRecord).status === 'ratified' || (r as ConflictReviewRecord).status === 'rejected'),
+    parsed = yaml.load(raw, { schema: yaml.CORE_SCHEMA });
+  } catch (err) {
+    throw new Error(
+      `Failed to parse authoritative conflict reviews at ${filePath}: ${err instanceof Error ? err.message : String(err)}`,
     );
-  } catch {
-    return [];
   }
+  if (parsed === null || parsed === undefined) return [];
+  if (typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error(`Invalid conflict reviews format at ${filePath}: expected YAML mapping.`);
+  }
+  const reviewsField = (parsed as { reviews?: unknown }).reviews;
+  if (reviewsField === undefined || reviewsField === null) return [];
+  if (!Array.isArray(reviewsField)) {
+    throw new Error(`Invalid conflict reviews format at ${filePath}: 'reviews' must be an array.`);
+  }
+  return reviewsField.filter(
+    (r): r is ConflictReviewRecord =>
+      Boolean(r) &&
+      typeof r === 'object' &&
+      typeof (r as ConflictReviewRecord).pairKey === 'string' &&
+      typeof (r as ConflictReviewRecord).sourceId === 'string' &&
+      typeof (r as ConflictReviewRecord).targetId === 'string' &&
+      ((r as ConflictReviewRecord).status === 'ratified' || (r as ConflictReviewRecord).status === 'rejected'),
+  );
 }
 
 export function writeFileAtomic(targetPath: string, content: string): void {
   fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  let existingMode: number | null = null;
+  try {
+    const st = fs.statSync(targetPath);
+    if (st.isFile()) {
+      existingMode = st.mode & 0o7777;
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code !== 'ENOENT') throw err;
+  }
+
   const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
   try {
-    fs.writeFileSync(tmpPath, content, 'utf8');
+    fs.writeFileSync(tmpPath, content, {
+      encoding: 'utf8',
+      ...(existingMode !== null ? { mode: existingMode } : {}),
+    });
+    if (existingMode !== null) {
+      fs.chmodSync(tmpPath, existingMode);
+    }
     fs.renameSync(tmpPath, targetPath);
   } catch (err) {
     try {
@@ -217,20 +250,69 @@ export function writeFileAtomic(targetPath: string, content: string): void {
   }
 }
 
+function withFileLock<T>(lockPath: string, fn: () => T): T {
+  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
+  const deadline = Date.now() + 5000;
+  let fd: number | null = null;
+  while (fd === null) {
+    try {
+      fd = fs.openSync(lockPath, 'wx', 0o600);
+      fs.writeFileSync(fd, `${process.pid}\n`, 'utf8');
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'EEXIST') throw err;
+      // Clear stale lockfile older than 30s
+      try {
+        const st = fs.statSync(lockPath);
+        if (Date.now() - st.mtimeMs > 30_000) {
+          fs.unlinkSync(lockPath);
+          continue;
+        }
+      } catch {
+        // lock released concurrently; retry
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for lock file ${lockPath}`);
+      }
+      // Short synchronous backoff using Atomics.wait on a private buffer
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
+    }
+  }
+  try {
+    return fn();
+  } finally {
+    try {
+      fs.closeSync(fd);
+    } catch {
+      // ignore
+    }
+    try {
+      if (fs.existsSync(lockPath)) fs.unlinkSync(lockPath);
+    } catch {
+      // ignore
+    }
+  }
+}
+
 export function upsertConflictReview(spaceDir: string, record: ConflictReviewRecord): void {
-  const existing = loadConflictReviews(spaceDir);
-  const byKey = new Map(existing.map((r) => [r.pairKey, r]));
-  byKey.set(record.pairKey, record);
-  const sorted = [...byKey.values()].sort((a, b) => a.pairKey.localeCompare(b.pairKey));
-  const serialized = yaml.dump(
-    {
-      version: 1,
-      description: 'Authoritative human conflict review decisions (DIP-0004)',
-      reviews: sorted,
-    },
-    { lineWidth: 120, noRefs: true },
-  );
-  writeFileAtomic(getConflictReviewsPath(spaceDir), serialized);
+  const reviewsPath = getConflictReviewsPath(spaceDir);
+  const lockPath = `${reviewsPath}.lock`;
+  withFileLock(lockPath, () => {
+    const existing = loadConflictReviews(spaceDir);
+    const byKey = new Map(existing.map((r) => [r.pairKey, r]));
+    byKey.set(record.pairKey, record);
+    const sorted = [...byKey.values()].sort((a, b) => a.pairKey.localeCompare(b.pairKey));
+    const serialized = yaml.dump(
+      {
+        version: 1,
+        description: 'Authoritative human conflict review decisions (DIP-0004)',
+        reviews: sorted,
+      },
+      { lineWidth: 120, noRefs: true },
+    );
+    writeFileAtomic(reviewsPath, serialized);
+  });
 }
 
 export function hasGraphNodesTable(db: Database.Database): boolean {
@@ -315,12 +397,14 @@ export function ensureGraphSchema(db: Database.Database): void {
   if (!edgeCols.has('edge_key')) {
     db.exec("ALTER TABLE edges ADD COLUMN edge_key TEXT NOT NULL DEFAULT ''");
     const existingEdges = db
-      .prepare('SELECT id, source_id, target_raw, edge_type, valid_from, valid_until FROM edges')
+      .prepare('SELECT id, source_id, target_id, target_raw, edge_type, syntax, valid_from, valid_until FROM edges')
       .all() as Array<{
       id: number;
       source_id: string;
+      target_id: string | null;
       target_raw: string;
       edge_type: string;
+      syntax: string;
       valid_from: string | null;
       valid_until: string | null;
     }>;
@@ -330,8 +414,10 @@ export function ensureGraphSchema(db: Database.Database): void {
         upd.run(
           computeEdgeKey({
             sourceId: e.source_id,
+            targetId: e.target_id,
             targetRaw: e.target_raw,
             edgeType: e.edge_type,
+            syntax: e.syntax,
             validFrom: e.valid_from,
             validUntil: e.valid_until,
           }),

@@ -168,6 +168,41 @@ extends: [[Ledger Base]] — adds actor identity checks to ledger cache
     const pruned = await compileEdgeEmbeddings(db, embedder, { onlyTyped: true, force: true });
     expect(pruned.totalStored).toBe(2);
 
+    // New-M7: fractional batchSize < 1 clamps safely to 1 instead of infinite loop
+    const frac = await compileEdgeEmbeddings(db, embedder, { onlyTyped: true, force: true, batchSize: 0.5 });
+    expect(frac.embedded).toBe(2);
+
+    // New-M6: changing rationale + recompiling without re-embedding does NOT serve stale vector semantics
+    fs.writeFileSync(
+      path.join(zettelDir, 'egress-proxy.md'),
+      `---\ntitle: Egress Proxy Architecture\nedges:\n  - target: "[[Direct Internet Egress]]"\n    type: conflicts_with\n    rationale: "Completely revised storage policy"\n    valid_from: "2026-06-01"\n---\n# Egress Proxy Architecture\n`,
+    );
+    compileSpace({ dataRoot: root, space: 'personal', spaceDir });
+    const staleHits = await searchEdgesSemantic(db, embedder, 'audit bypass', {
+      edgeTypes: ['conflicts_with'],
+      asOf: '2027-01-01',
+      limit: 5,
+    });
+    expect(staleHits.length).toBe(0);
+
+    // New-M5: same targetRaw with different syntax/resolved target produces distinct edge_keys
+    const { computeEdgeKey } = await import('../src-ts/schema.js');
+    const k1 = computeEdgeKey({
+      sourceId: 'src',
+      targetRaw: 'b.md',
+      targetId: 'node-1',
+      syntax: 'wiki-link',
+      edgeType: 'related',
+    });
+    const k2 = computeEdgeKey({
+      sourceId: 'src',
+      targetRaw: 'b.md',
+      targetId: 'node-2',
+      syntax: 'markdown-link',
+      edgeType: 'related',
+    });
+    expect(k1).not.toBe(k2);
+
     db.close();
     fs.rmSync(root, { recursive: true, force: true });
   });

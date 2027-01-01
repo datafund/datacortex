@@ -106,9 +106,10 @@ export async function compileEdgeEmbeddings(
   const onlyTyped = opts.onlyTyped ?? false;
   const onlyResolved = opts.onlyResolved ?? false;
   const force = opts.force ?? false;
-  const batchSize = opts.batchSize && Number.isFinite(opts.batchSize) && opts.batchSize > 0
-    ? Math.floor(opts.batchSize)
-    : 64;
+  const batchSize =
+    opts.batchSize !== undefined && Number.isFinite(opts.batchSize) && opts.batchSize > 0
+      ? Math.max(1, Math.floor(opts.batchSize))
+      : 64;
 
   const whereClauses: string[] = ["e.edge_key != ''"];
   if (onlyTyped) whereClauses.push("e.edge_type != 'related'");
@@ -314,6 +315,7 @@ export async function searchEdgesSemantic(
       SELECT e.id AS edge_id,
              ee.edge_key,
              ee.context_text,
+             ee.context_sha1,
              ee.vector,
              e.source_id,
              s.title AS source_title,
@@ -335,6 +337,7 @@ export async function searchEdgesSemantic(
     edge_id: number;
     edge_key: string;
     context_text: string;
+    context_sha1: string;
     vector: Buffer;
     source_id: string;
     source_title: string;
@@ -352,6 +355,14 @@ export async function searchEdgesSemantic(
   for (const r of rows) {
     if (typeFilter && !typeFilter.has(r.edge_type)) continue;
     if (!isTemporallyActive(r.valid_from, r.valid_until, opts.asOf)) continue;
+    // Never serve stale embedding semantics when a note title or edge rationale changed after embedding
+    const expectedContext = formatEdgeContext({
+      sourceTitle: r.source_title,
+      edgeType: r.edge_type,
+      targetTitle: r.target_title,
+      rationale: r.rationale,
+    });
+    if (r.context_sha1 !== sha1(expectedContext)) continue;
     const vec = fromFloat32Buffer(r.vector);
     const score = cosineNormalized(queryVec, vec);
     if (score < minScore) continue;

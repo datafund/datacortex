@@ -47,8 +47,87 @@ const WIKI_LINK_RE = /(?<![!#])\[\[([^\]]+)\]\]/g;
 const MARKDOWN_LINK_RE = /(?<!!)\[[^\]]+\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
 const HASHTAG_RE = /(?:^|\s)#([a-zA-Z][a-zA-Z0-9_-]*)/g;
 const CROSS_SPACE_RE = /(?:^|\/)\d+-[a-zA-Z0-9_-]+\//;
-const INLINE_CODE_RE = /`+[^`]*`+/g;
 const FENCE_OPEN_RE = /^(`{3,}|~{3,})/;
+
+/**
+ * Strip fenced code blocks and CommonMark inline code spans (supporting arbitrary backtick-run
+ * lengths and multiline inline code spans) while preserving newlines 1:1 so line numbers stay exact.
+ */
+function stripMarkdownCodePreserveLines(body: string): string {
+  const lines = body.split(/\r?\n/);
+  const maskedLines: string[] = [];
+  let activeFence: { char: string; len: number } | null = null;
+
+  for (const line of lines) {
+    const trimmed = line.trimStart();
+    const fenceMatch = trimmed.match(FENCE_OPEN_RE);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      const fChar = marker[0];
+      const fLen = marker.length;
+      if (!activeFence) {
+        activeFence = { char: fChar, len: fLen };
+        maskedLines.push('');
+        continue;
+      }
+      const rest = trimmed.slice(fLen).trim();
+      if (fChar === activeFence.char && fLen >= activeFence.len && rest.length === 0) {
+        activeFence = null;
+      }
+      maskedLines.push('');
+      continue;
+    }
+    maskedLines.push(activeFence ? '' : line);
+  }
+
+  const text = maskedLines.join('\n');
+  let out = '';
+  let i = 0;
+  const n = text.length;
+
+  while (i < n) {
+    if (text[i] === '`') {
+      let runEnd = i;
+      while (runEnd < n && text[runEnd] === '`') runEnd++;
+      const tickLen = runEnd - i;
+
+      // Search for a matching closing backtick run of exact length `tickLen`
+      let j = runEnd;
+      let closeStart = -1;
+      while (j < n) {
+        if (text[j] === '`') {
+          let closeEnd = j;
+          while (closeEnd < n && text[closeEnd] === '`') closeEnd++;
+          if (closeEnd - j === tickLen) {
+            closeStart = j;
+            break;
+          }
+          j = closeEnd;
+        } else {
+          j++;
+        }
+      }
+
+      if (closeStart !== -1) {
+        const spanEnd = closeStart + tickLen;
+        for (let k = i; k < spanEnd; k++) {
+          out += text[k] === '\n' ? '\n' : ' ';
+        }
+        i = spanEnd;
+        continue;
+      }
+
+      // Unclosed backtick run: emit literally
+      out += text.slice(i, runEnd);
+      i = runEnd;
+      continue;
+    }
+    out += text[i];
+    i++;
+  }
+
+  return out;
+}
 
 export function cleanWikiTarget(raw: string): string {
   const withoutAlias = raw.includes('|') ? raw.split('|', 1)[0] : raw;
@@ -94,7 +173,8 @@ function parseFrontmatter(content: string): { fm: Record<string, unknown>; body:
   }
   let fm: Record<string, unknown> = {};
   try {
-    const loaded = yaml.load(match[1]);
+    // Use CORE_SCHEMA so unquoted ISO timestamps stay strings and normalize identically to quoted strings (M7)
+    const loaded = yaml.load(match[1], { schema: yaml.CORE_SCHEMA });
     if (loaded && typeof loaded === 'object' && !Array.isArray(loaded)) {
       fm = loaded as Record<string, unknown>;
     }
@@ -125,7 +205,8 @@ const SENTINEL_TARGETS = new Set(['none', 'null', 'n/a', 'na', 'nil', '-']);
 function parseEdgeTargetWrapper(raw: string): { target: string; syntax: 'wiki-link' | 'frontmatter' } {
   const trimmed = raw.trim();
   const m = trimmed.match(/^\[\[([^\]]+)\]\]$/);
-  const target = cleanWikiTarget(m ? m[1] : trimmed);
+  // Only split on `|` alias separator for wikilinks; keep plain frontmatter file paths verbatim (H4)
+  const target = m ? cleanWikiTarget(m[1]) : trimmed;
   if (SENTINEL_TARGETS.has(target.toLowerCase())) {
     return { target: '', syntax: m ? 'wiki-link' : 'frontmatter' };
   }
@@ -285,34 +366,13 @@ export function parseNote(filePath: string, content: string): ParsedNote {
     }
   }
 
-  // 3. Body scan (line-by-line, tracking fenced code block delimiter char and length)
-  const lines = body.split(/\r?\n/);
-  let activeFence: { char: string; len: number } | null = null;
+  // 3. Body scan (line-by-line after stripping fenced blocks and multiline/multi-tick inline code spans)
+  const lines = stripMarkdownCodePreserveLines(body).split('\n');
 
   for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    const trimmed = line.trimStart();
-    const fenceMatch = trimmed.match(FENCE_OPEN_RE);
-    if (fenceMatch) {
-      const marker = fenceMatch[1];
-      const fChar = marker[0];
-      const fLen = marker.length;
-      if (!activeFence) {
-        activeFence = { char: fChar, len: fLen };
-        continue;
-      }
-      // Closing fence must use the same character, at least the opening length, and no info string
-      const restOfLine = trimmed.slice(fLen).trim();
-      if (fChar === activeFence.char && fLen >= activeFence.len && restOfLine.length === 0) {
-        activeFence = null;
-      }
-      continue;
-    }
-    if (activeFence) continue;
+    const cleanLine = lines[i];
+    if (!cleanLine.trim()) continue;
     const lineNumber = bodyStartLine + i;
-
-    // Strip inline code spans so `` `[[NotALink]]` `` and `` `#not-a-tag` `` are ignored
-    const cleanLine = line.replace(INLINE_CODE_RE, ' ');
 
     // 3a. Inline typed wikilink line: `extends: [[Target]] — rationale`
     const typedMatch = cleanLine.match(TYPED_LINE_RE);

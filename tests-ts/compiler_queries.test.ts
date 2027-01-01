@@ -301,4 +301,29 @@ describe('Datacortex v2 compiler & deterministic queries (P1)', () => {
       fs.rmSync(root, { recursive: true, force: true });
     }
   });
+
+  it('aborts compilation if an explicit scanPath root disappears instead of deleting nodes (M3)', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'datacortex-m3-root-'));
+    const spaceDir = path.join(root, '0-personal');
+    const zettelDir = path.join(spaceDir, '3-knowledge', 'zettel');
+    fs.mkdirSync(zettelDir, { recursive: true });
+    fs.writeFileSync(path.join(zettelDir, 'ok.md'), `---\ntitle: OK\n---\nGood note.\n`);
+
+    compileSpace({ dataRoot: root, space: 'personal', spaceDir, scanPaths: [path.join(spaceDir, '3-knowledge')] });
+    expect(() =>
+      compileSpace({
+        dataRoot: root,
+        space: 'personal',
+        spaceDir,
+        scanPaths: [path.join(spaceDir, 'nonexistent-root')],
+      }),
+    ).toThrow(/scan|exist|missing/i);
+
+    const db = new Database(path.join(spaceDir, '.datacore', 'knowledge.db'), { readonly: true });
+    const count = (db.prepare('SELECT COUNT(*) AS n FROM graph_nodes').get() as { n: number }).n;
+    db.close();
+    expect(count).toBe(1);
+
+    fs.rmSync(root, { recursive: true, force: true });
+  });
 });

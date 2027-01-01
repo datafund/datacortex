@@ -42,20 +42,30 @@ function getQmdCollectionsManifestPath(spaceDir: string): string {
   return path.join(spaceDir, '.datacore', 'qmd-collections.json');
 }
 
+export const QMD_IGNORE_PATTERNS = [
+  '**/_archive/**',
+  '**/2-projects/**',
+  '**/node_modules/**',
+  '**/.git/**',
+  '**/.datacore/**',
+  '**/.obsidian/**',
+];
+
 function collectionKeyForSubdir(subdir: string): string {
   if (subdir === '3-knowledge') return 'knowledge';
   return subdir.replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '').toLowerCase() || 'notes';
 }
 
-function buildCollectionsConfig(
+export function resolveQmdCollections(
   spaceDir: string,
   collectionRoot?: string,
-): Record<string, { path: string; pattern: string }> {
+): Record<string, { path: string; pattern: string; ignore?: string[] }> {
   if (collectionRoot) {
     return {
       knowledge: {
         path: path.resolve(collectionRoot),
         pattern: '**/*.md',
+        ignore: QMD_IGNORE_PATTERNS,
       },
     };
   }
@@ -64,7 +74,7 @@ function buildCollectionsConfig(
   if (fs.existsSync(manifestPath)) {
     try {
       const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
-        collections?: Record<string, { path: string; pattern: string }>;
+        collections?: Record<string, { path: string; pattern: string; ignore?: string[] }>;
       };
       if (parsed?.collections && Object.keys(parsed.collections).length > 0) {
         return parsed.collections;
@@ -74,14 +84,15 @@ function buildCollectionsConfig(
     }
   }
 
-  // Align QMD corpus with compiler's DEFAULT_SCAN_SUBDIRS (M5)
-  const collections: Record<string, { path: string; pattern: string }> = {};
+  // Align QMD corpus with compiler's DEFAULT_SCAN_SUBDIRS and SKIP_DIRS exclusions (M5)
+  const collections: Record<string, { path: string; pattern: string; ignore?: string[] }> = {};
   for (const sub of DEFAULT_SCAN_SUBDIRS) {
     const full = path.join(spaceDir, sub);
     if (fs.existsSync(full) && fs.statSync(full).isDirectory()) {
       collections[collectionKeyForSubdir(sub)] = {
         path: full,
         pattern: '**/*.md',
+        ignore: QMD_IGNORE_PATTERNS,
       };
     }
   }
@@ -89,6 +100,7 @@ function buildCollectionsConfig(
     collections.knowledge = {
       path: path.join(spaceDir, '3-knowledge'),
       pattern: '**/*.md',
+      ignore: QMD_IGNORE_PATTERNS,
     };
   }
   return collections;
@@ -97,10 +109,13 @@ function buildCollectionsConfig(
 export async function openSpaceQmdStore(
   spaceDir: string,
   collectionRoot?: string,
-): Promise<{ store: QMDStore; collections: Record<string, { path: string; pattern: string }> }> {
+): Promise<{
+  store: QMDStore;
+  collections: Record<string, { path: string; pattern: string; ignore?: string[] }>;
+}> {
   const dbPath = getSpaceQmdDbPath(spaceDir);
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-  const collections = buildCollectionsConfig(spaceDir, collectionRoot);
+  const collections = resolveQmdCollections(spaceDir, collectionRoot);
   if (collectionRoot) {
     writeFileAtomic(
       getQmdCollectionsManifestPath(spaceDir),
@@ -112,27 +127,6 @@ export async function openSpaceQmdStore(
     config: { collections },
   });
   return { store, collections };
-}
-
-function countRemainingUnembeddedHashes(qmdDbPath: string): number {
-  if (!fs.existsSync(qmdDbPath)) return 0;
-  let db: Database.Database | null = null;
-  try {
-    db = new Database(qmdDbPath, { readonly: true });
-    const row = db
-      .prepare(`
-        SELECT COUNT(DISTINCT d.hash) AS n
-        FROM documents d
-        LEFT JOIN content_vectors cv ON cv.hash = d.hash
-        WHERE d.active = 1 AND cv.hash IS NULL
-      `)
-      .get() as { n: number } | undefined;
-    return row?.n ?? 0;
-  } catch {
-    return 0;
-  } finally {
-    db?.close();
-  }
 }
 
 export async function indexSpaceWithQmd(
@@ -158,6 +152,7 @@ export async function indexSpaceWithQmd(
   let upd: Awaited<ReturnType<QMDStore['update']>>;
   let totalEmbeddedChunks = 0;
   let passesRun = 0;
+  let remainingToEmbed: number | undefined;
   const dbPath = store.dbPath;
 
   try {
@@ -166,6 +161,8 @@ export async function indexSpaceWithQmd(
       const emb = await store.embed();
       totalEmbeddedChunks += emb.chunksEmbedded;
       passesRun = 1;
+      // M9: Use QMD's native model/chunk-aware getStatus().needsEmbedding (never swallow errors into 0)
+      remainingToEmbed = (await store.getStatus()).needsEmbedding;
     }
   } finally {
     await store.close();
@@ -173,9 +170,7 @@ export async function indexSpaceWithQmd(
 
   // M9: If QMD hit its internal 30-min session timeout and caller requested multiple passes,
   // open a fresh store session per pass until remaining unembedded hashes reach 0 or maxPasses.
-  let remainingToEmbed: number | undefined;
-  if (opts.embed) {
-    remainingToEmbed = countRemainingUnembeddedHashes(dbPath);
+  if (opts.embed && remainingToEmbed !== undefined) {
     while (remainingToEmbed > 0 && passesRun < maxPasses) {
       const before = remainingToEmbed;
       const next = await openSpaceQmdStore(spaceDir, opts.collectionRoot);
@@ -183,10 +178,10 @@ export async function indexSpaceWithQmd(
         const emb = await next.store.embed();
         totalEmbeddedChunks += emb.chunksEmbedded;
         passesRun++;
+        remainingToEmbed = (await next.store.getStatus()).needsEmbedding;
       } finally {
         await next.store.close();
       }
-      remainingToEmbed = countRemainingUnembeddedHashes(dbPath);
       if (remainingToEmbed >= before) break; // guard against non-progressing loop
     }
   }
@@ -280,11 +275,11 @@ export async function querySpaceQmd(
  * or boolean operators never trigger silent syntax errors (M5).
  */
 export function sanitizeFts5Query(raw: string): string {
-  const tokens = raw
-    .replace(/["'*:^()[\]{}]/g, ' ')
-    .split(/[^a-zA-Z0-9_]+/)
+  // Unicode-aware tokenization preserving CJK, accented Latin, and single-char non-ASCII terms
+  const matches = raw.match(/[\p{L}\p{N}_]+/gu) ?? [];
+  const tokens = matches
     .map((t) => t.trim())
-    .filter((t) => t.length >= 2);
+    .filter((t) => t.length >= 2 || /[^\x00-\x7F]/.test(t));
   if (tokens.length === 0) return '';
   return tokens.map((t) => `"${t}"`).join(' AND ');
 }

@@ -85,11 +85,14 @@ describe('#625 Link-on-capture suggestion helper (read-only proposals)', () => {
     compileSpace({ dataRoot: root, space: 'personal', spaceDir });
     const db = new Database(path.join(spaceDir, '.datacore', 'knowledge.db'), { readonly: true });
 
-    // C3: absolute outside path, traversal, symlink escape, and non-md all rejected
+    // C3: absolute outside path, traversal, symlink escape, non-md, and in-space symlink to non-md all rejected
+    const inSpaceNonMdSymlink = path.join(zettelDir, 'alias.md');
+    fs.symlinkSync(nonMdFile, inSpaceNonMdSymlink);
     await expect(suggestLinks({ db, spaceDir, notePath: outsideSecret })).rejects.toThrow(/space|outside/i);
     await expect(suggestLinks({ db, spaceDir, notePath: path.join(zettelDir, '../../../outside/secret.md') })).rejects.toThrow(/space|outside/i);
     await expect(suggestLinks({ db, spaceDir, notePath: symlinkEscape })).rejects.toThrow(/space|outside/i);
     await expect(suggestLinks({ db, spaceDir, notePath: nonMdFile })).rejects.toThrow(/\.md|markdown/i);
+    await expect(suggestLinks({ db, spaceDir, notePath: inSpaceNonMdSymlink })).rejects.toThrow(/\.md|markdown/i);
 
     // M8: well-connected content note (outDegree >= 5) is STILL suggested as an outbound target
     const res = await suggestLinks({

@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { parseNote } from '../src-ts/parser.js';
+import { buildNodeLookupIndex, resolveTarget } from '../src-ts/resolver.js';
 import { VALID_EDGE_TYPES, EPISTEMIC_TIERS } from '../src-ts/schema.js';
 
 describe('Datacortex v2 parser (P0c + P1 authoring surface)', () => {
@@ -199,5 +200,73 @@ Footer after horizontal rule [[Footer Target]]
     expect(targets).not.toContain('Nested Fence Fake');
     expect(targets).not.toContain('Still Inside Four Backticks');
     expect(parsed.tags).not.toContain('architecture-section');
+  });
+
+  it('handles multiline & double-backtick inline code, special-char frontmatter paths, bare relative md links, and quoted/unquoted timestamps (Wave 3)', () => {
+    // H3: multiline backtick span & double-backtick span containing single backtick
+    const codeMd = `---
+title: Code Spans
+edges:
+  - target: 3-knowledge/a|b.md
+    type: conflicts_with
+    valid_from: 2027-01-01T00:30:00+02:00
+  - target: 3-knowledge/c#d.md
+    type: extends
+    valid_from: "2027-01-01T00:30:00+02:00"
+---
+Intro \`span line 1
+conflicts_with: [[MultiLineCode]] — must be ignored
+span line 3\` end.
+Double ticks \`\`contains \` single tick [[DoubleTickCode]] inside\`\` end.
+`;
+    const parsed = parseNote('/v/3-knowledge/src.md', codeMd);
+    const targets = parsed.edges.map((e) => e.target);
+    expect(targets).not.toContain('MultiLineCode');
+    expect(targets).not.toContain('DoubleTickCode');
+
+    // H4: frontmatter relPaths with `|` and `#` keep full identity & resolve
+    const pipeEdge = parsed.edges.find((e) => e.type === 'conflicts_with');
+    const hashEdge = parsed.edges.find((e) => e.type === 'extends');
+    expect(pipeEdge?.target).toBe('3-knowledge/a|b.md');
+    expect(hashEdge?.target).toBe('3-knowledge/c#d.md');
+
+    // M7: quoted and unquoted YAML timestamps normalize identically
+    expect(pipeEdge?.validFrom).toBe('2027-01-01');
+    expect(hashEdge?.validFrom).toBe('2027-01-01');
+
+    const idx = buildNodeLookupIndex([
+      {
+        id: 'pipe-node',
+        path: '/v/3-knowledge/a|b.md',
+        relPath: '3-knowledge/a|b.md',
+        title: 'Pipe Node',
+        stem: 'a|b',
+        isStub: false,
+        aliases: [],
+      },
+      {
+        id: 'hash-node',
+        path: '/v/3-knowledge/c#d.md',
+        relPath: '3-knowledge/c#d.md',
+        title: 'Hash Node',
+        stem: 'c#d',
+        isStub: false,
+        aliases: [],
+      },
+      {
+        id: 'other-b',
+        path: '/v/3-knowledge/other/b.md',
+        relPath: '3-knowledge/other/b.md',
+        title: 'Other B',
+        stem: 'b',
+        isStub: false,
+        aliases: [],
+      },
+    ]);
+    expect(resolveTarget(pipeEdge!.target, pipeEdge!.syntax, '/v/3-knowledge/src.md', idx)).toBe('pipe-node');
+    expect(resolveTarget(hashEdge!.target, hashEdge!.syntax, '/v/3-knowledge/src.md', idx)).toBe('hash-node');
+
+    // M1: bare relative markdown link `[B](b.md)` must NOT fall back to another directory's `b.md`
+    expect(resolveTarget('b.md', 'markdown-link', '/v/3-knowledge/sub/src.md', idx)).toBeNull();
   });
 });

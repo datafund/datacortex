@@ -151,6 +151,9 @@ function resolveContainedMarkdownPath(spaceDir: string, notePath: string): {
     if (!isInside(realTarget)) {
       throw new Error(`note_path resolves outside the requested space directory: ${notePath}`);
     }
+    if (path.extname(realTarget).toLowerCase() !== '.md') {
+      throw new Error(`note_path resolved target must be a markdown (.md) file: ${notePath}`);
+    }
     const stat = fs.statSync(realTarget);
     if (!stat.isFile()) {
       throw new Error(`note_path must be a regular file: ${notePath}`);

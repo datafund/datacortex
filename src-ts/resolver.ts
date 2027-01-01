@@ -104,20 +104,27 @@ export function resolveTarget(
   const cleaned = targetRaw.trim().replace(/\\+$/, '').trim();
   if (!cleaned) return null;
 
+  // H4: Frontmatter targets may carry exact relative paths containing `#` or `|` (e.g. `3-knowledge/a|b.md`).
+  // Check exact `relPath` match BEFORE stripping heading/block fragments.
+  if (syntax === 'frontmatter') {
+    const verbatimNoMd = cleaned.replace(/\.md$/i, '').replace(/\\/g, '/').replace(/^\/+|\/+$/g, '');
+    if (verbatimNoMd) {
+      const exactRel = idx.byRelPath.get(verbatimNoMd.toLowerCase());
+      if (exactRel) return exactRel;
+    }
+  }
+
   const pagePart = cleaned.split('#', 1)[0].split('^', 1)[0].trim().replace(/\\+$/, '').trim();
   if (!pagePart) return null;
 
-  // Relative/qualified markdown link resolution against source file directory.
-  // Never fall back to local basename/title matching when an explicit relative path misses
-  // (prevents cross-space links like `../../../1-team/.../target.md` binding to a local `target.md`).
+  // M1: Markdown links (`[B](b.md)`, `[B](../other/b.md)`) resolve strictly relative to the source file
+  // directory. Never fall back to global basename/title lookup across other directories.
   if (syntax === 'markdown-link') {
     const decoded = safeDecodeURIComponent(pagePart);
     const resolvedAbs = path.resolve(path.dirname(sourceFilePath), decoded);
     const exact = idx.byAbsPath.get(resolvedAbs.toLowerCase());
     if (exact) return exact;
-    if (/^(?:\.\.?\/|\/)/.test(decoded) || decoded.includes('/')) {
-      return null;
-    }
+    return null;
   }
 
   const noMd = pagePart.replace(/\.md$/i, '');

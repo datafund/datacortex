@@ -378,4 +378,146 @@ describe('P3: Candidate-conflict detection with mandatory human ratification gat
     db.close();
     fs.rmSync(root, { recursive: true, force: true });
   });
+
+  it('keeps SQLite retryable on review-file write failure, refuses corrupt review YAML overwrite, preserves 0600 mode, checks target SHA, refreshes stale proposals, and remaps pair_key (Wave 3)', async () => {
+    const { loadConflictReviews, upsertConflictReview, getConflictReviewsPath, writeFileAtomic } =
+      await import('../src-ts/schema.js');
+
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'datacortex-p3-wave3-'));
+    const spaceDir = path.join(root, '0-personal');
+    const zettelDir = path.join(spaceDir, '3-knowledge', 'zettel');
+    fs.mkdirSync(zettelDir, { recursive: true });
+
+    const fileA = path.join(zettelDir, 'policy-a.md');
+    const fileB = path.join(zettelDir, 'policy-b.md');
+    fs.writeFileSync(fileA, `---\ntitle: Policy A\n---\nAlways require strict encryption on disk.\n`);
+    fs.writeFileSync(fileB, `---\ntitle: Policy B\n---\nNever require strict encryption on disk.\n`);
+    fs.chmodSync(fileA, 0o600);
+
+    // New-H3: writeFileAtomic preserves existing 0600 permissions
+    writeFileAtomic(fileA, `---\ntitle: Policy A\n---\nAlways require strict encryption on disk.\n`);
+    expect(fs.statSync(fileA).mode & 0o777).toBe(0o600);
+
+    compileSpace({ dataRoot: root, space: 'personal', spaceDir });
+    const dbPath = path.join(spaceDir, '.datacore', 'knowledge.db');
+    const db = new Database(dbPath);
+    const nodeA = db.prepare("SELECT id FROM graph_nodes WHERE title = 'Policy A'").get() as { id: string };
+    const nodeB = db.prepare("SELECT id FROM graph_nodes WHERE title = 'Policy B'").get() as { id: string };
+
+    const proposals = await proposeConflicts(db, {
+      pairProvider: async () => [{ sourceId: nodeA.id, targetId: nodeB.id, similarity: 0.9 }],
+      judge: async () => ({ isConflict: true, confidence: 0.92, rationale: 'Opposite encryption rule', judgeModel: 'test' }),
+      minSimilarity: 0.7,
+      minConfidence: 0.5,
+    });
+    expect(proposals.length).toBe(1);
+
+    // New-H1: If conflict-reviews.yaml cannot be written (directory blocks rename), reject throws AND SQLite stays pending
+    const reviewsPath = getConflictReviewsPath(spaceDir);
+    fs.mkdirSync(reviewsPath, { recursive: true });
+    expect(() =>
+      ratifyConflictProposal(db, {
+        proposalId: proposals[0].id,
+        decision: 'reject',
+        humanConfirmed: true,
+        spaceDir,
+      }),
+    ).toThrow();
+    const stillPending = db.prepare('SELECT status FROM conflict_proposals WHERE id = ?').get(proposals[0].id) as {
+      status: string;
+    };
+    expect(stillPending.status).toBe('pending');
+    fs.rmSync(reviewsPath, { recursive: true, force: true });
+
+    // New-H2: Corrupt conflict-reviews.yaml must throw and NEVER be silently overwritten
+    const corruptText = 'reviews: [unclosed: yaml: :::\n';
+    fs.writeFileSync(reviewsPath, corruptText, 'utf8');
+    expect(() => loadConflictReviews(spaceDir)).toThrow();
+    expect(() =>
+      upsertConflictReview(spaceDir, {
+        pairKey: 'a::b',
+        sourceId: 'a',
+        targetId: 'b',
+        status: 'rejected',
+        rationale: 'test',
+        similarity: 0.9,
+        confidence: 0.9,
+        judgeModel: 'test',
+        createdAt: new Date().toISOString(),
+        reviewedAt: new Date().toISOString(),
+        reviewedBy: 'owner',
+      }),
+    ).toThrow();
+    expect(fs.readFileSync(reviewsPath, 'utf8')).toBe(corruptText);
+    fs.unlinkSync(reviewsPath);
+
+    // H4: Target note modified after proposal -> ratify throws stale-hash error
+    fs.writeFileSync(fileB, `---\ntitle: Policy B\n---\nNever require strict encryption on disk (updated).\n`);
+    expect(() =>
+      ratifyConflictProposal(db, {
+        proposalId: proposals[0].id,
+        decision: 'ratify',
+        humanConfirmed: true,
+        spaceDir,
+      }),
+    ).toThrow(/stale|modified/i);
+
+    // New-M4: Recompiling + calling proposeConflicts refreshes the stale pending proposal so ratification succeeds
+    compileSpace({ dataRoot: root, space: 'personal', spaceDir });
+    const refreshed = await proposeConflicts(db, {
+      pairProvider: async () => [{ sourceId: nodeA.id, targetId: nodeB.id, similarity: 0.91 }],
+      judge: async () => ({ isConflict: true, confidence: 0.95, rationale: 'Updated conflict rationale', judgeModel: 'test' }),
+      minSimilarity: 0.7,
+      minConfidence: 0.5,
+    });
+    expect(refreshed.length).toBe(1);
+    expect(refreshed[0].rationale).toBe('Updated conflict rationale');
+
+    const ratified = ratifyConflictProposal(db, {
+      proposalId: refreshed[0].id,
+      decision: 'ratify',
+      humanConfirmed: true,
+      spaceDir,
+    });
+    expect(ratified.status).toBe('ratified');
+    // Mode 0600 preserved on ratified source markdown note
+    expect(fs.statSync(fileA).mode & 0o777).toBe(0o600);
+
+    // New-M10: Rehydrating reviews with old node IDs (e.g. after space dir rename) recomputes pair_key from remapped IDs
+    const renamedSpaceDir = path.join(root, '9-personal');
+    fs.renameSync(spaceDir, renamedSpaceDir);
+    // Write a rejected review keyed by OLD node IDs into renamedSpaceDir
+    const renamedReviewsPath = getConflictReviewsPath(renamedSpaceDir);
+    fs.unlinkSync(renamedReviewsPath);
+    upsertConflictReview(renamedSpaceDir, {
+      pairKey: 'old-a::old-b',
+      sourceId: 'old-a',
+      targetId: 'old-b',
+      sourceRelPath: '3-knowledge/zettel/policy-a.md',
+      targetRelPath: '3-knowledge/zettel/policy-b.md',
+      status: 'rejected',
+      rationale: 'Already rejected before rename',
+      similarity: 0.85,
+      confidence: 0.8,
+      judgeModel: 'test',
+      createdAt: new Date().toISOString(),
+      reviewedAt: new Date().toISOString(),
+      reviewedBy: 'owner',
+    });
+    db.close();
+
+    compileSpace({ dataRoot: root, space: 'personal', spaceDir: renamedSpaceDir });
+    const db2 = new Database(path.join(renamedSpaceDir, '.datacore', 'knowledge.db'));
+    const newA = db2.prepare("SELECT id FROM graph_nodes WHERE title = 'Policy A'").get() as { id: string };
+    const newB = db2.prepare("SELECT id FROM graph_nodes WHERE title = 'Policy B'").get() as { id: string };
+    const expectedPairKey = [newA.id, newB.id].sort().join('::');
+    const row = db2
+      .prepare('SELECT pair_key, status FROM conflict_proposals WHERE source_id = ? AND target_id = ?')
+      .get(newA.id, newB.id) as { pair_key: string; status: string } | undefined;
+    expect(row?.status).toBe('rejected');
+    expect(row?.pair_key).toBe(expectedPairKey);
+
+    db2.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
 });

@@ -51,7 +51,13 @@ function getDataRoot(): string {
 
 function getArg(args: string[], flag: string): string | undefined {
   const idx = args.indexOf(flag);
-  return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : undefined;
+  if (idx < 0) return undefined;
+  const val = args[idx + 1];
+  if (val === undefined || val.startsWith('--')) {
+    console.error(`Flag '${flag}' requires a value.`);
+    process.exit(1);
+  }
+  return val;
 }
 
 function parsePositiveInt(raw: string | undefined, fallback: number, flagName: string): number {
@@ -261,12 +267,21 @@ async function main(): Promise<void> {
 
     if (cmd === 'search-edges') {
       const typesRaw = getArg(args, '--types');
-      const edgeTypes = typesRaw
-        ? (typesRaw
-            .split(',')
-            .map((s) => s.trim())
-            .filter((s) => VALID_EDGE_TYPE_SET.has(s)) as EdgeType[])
-        : undefined;
+      let edgeTypes: EdgeType[] | undefined;
+      if (typesRaw !== undefined) {
+        const parts = typesRaw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        const invalid = parts.filter((s) => !VALID_EDGE_TYPE_SET.has(s));
+        if (parts.length === 0 || invalid.length > 0) {
+          console.error(
+            `Invalid --types value '${typesRaw}'. Valid types: ${[...VALID_EDGE_TYPE_SET].join(', ')}.`,
+          );
+          process.exit(1);
+        }
+        edgeTypes = parts as EdgeType[];
+      }
       const embedder = await createLocalGgufEmbedder();
       try {
         const hits = await searchEdgesSemantic(db, embedder, target, {

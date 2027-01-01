@@ -31,6 +31,14 @@
     "node-llama-cpp": "^3.22.3",
     "sqlite-vec": "^0.1.9"
   },
+  "peerDependencies": {
+    "@datacore-one/mcp": ">=2.0.0"
+  },
+  "peerDependenciesMeta": {
+    "@datacore-one/mcp": {
+      "optional": true
+    }
+  },
   "devDependencies": {
     "@types/better-sqlite3": "^7.6.13",
     "@types/js-yaml": "^4.0.9",
