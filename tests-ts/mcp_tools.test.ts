@@ -20,13 +20,14 @@ describe('Datacortex v2 MCP tools (tools/index.js)', () => {
         'search_edges',
         'propose_conflicts',
         'list_conflict_proposals',
-        'ratify_conflict',
         'suggest_links',
         'tasks',
         'patterns',
         'find_by_skill',
       ]),
     );
+    // H1: Conflict ratification is CLI-only — never exposed on autonomous MCP surface
+    expect(names).not.toContain('ratify_conflict');
 
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'datacortex-mcp-'));
     const zettelDir = path.join(root, '0-personal', '3-knowledge', 'zettel');
@@ -87,6 +88,15 @@ describe('Datacortex v2 MCP tools (tools/index.js)', () => {
     );
     expect(suggested.readOnly).toBe(true);
     expect(suggested.outbound.length).toBeGreaterThanOrEqual(1);
+
+    // C3: MCP suggest_links rejects note_path outside spaceDir
+    const outsidePath = path.join(root, 'outside.md');
+    fs.writeFileSync(outsidePath, '# Outside\n');
+    const blocked = await byName.get('suggest_links')!(
+      { space: 'personal', note_path: outsidePath },
+      ctx,
+    );
+    expect(blocked.error).toMatch(/space|outside/i);
 
     fs.rmSync(root, { recursive: true, force: true });
   });

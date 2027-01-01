@@ -126,6 +126,19 @@ extends: [[Ledger Base]] — adds actor identity checks to ledger cache
     expect(second.skipped).toBe(3);
     expect(embedder.calls.length).toBe(beforeCalls);
 
+    // C1: Recompiling the space MUST NOT wipe cached edge embeddings
+    compileSpace({ dataRoot: root, space: 'personal', spaceDir });
+    const afterRecompile = await compileEdgeEmbeddings(db, embedder, { onlyTyped: true });
+    expect(afterRecompile.embedded).toBe(0);
+    expect(afterRecompile.skipped).toBe(3);
+    expect(afterRecompile.pruned).toBe(0);
+    expect(afterRecompile.totalStored).toBe(3);
+
+    // H2: Partial run with `limit: 1` MUST NOT prune other live cached embeddings as orphans
+    const limited = await compileEdgeEmbeddings(db, embedder, { onlyTyped: true, limit: 1 });
+    expect(limited.pruned).toBe(0);
+    expect(limited.totalStored).toBe(3);
+
     // Semantic relation search for egress proxy conflicts on 2027-01-01 excludes expired 2025 conflict
     const hits = await searchEdgesSemantic(db, embedder, 'everything that conflicts with egress proxy audit bypass', {
       edgeTypes: ['conflicts_with'],

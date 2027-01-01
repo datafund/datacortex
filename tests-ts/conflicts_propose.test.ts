@@ -10,6 +10,7 @@ import {
   listConflictProposals,
   ratifyConflictProposal,
   createGeminiConflictJudge,
+  defaultHeuristicConflictJudge,
   HumanConfirmationRequiredError,
   type CandidatePairProvider,
   type ConflictJudge,
@@ -74,28 +75,55 @@ describe('P3: Candidate-conflict detection with mandatory human ratification gat
     // Still 0 asserted conflicts after blocked call
     expect(getConflicts(db, nodeA.id).length).toBe(0);
 
-    // Human ratifies -> writes conflicts_with line to source markdown (DIP-0004) + syncs edges table
+    // C2: invalid decision value MUST throw and MUST NOT mutate markdown or edges
+    expect(() =>
+      ratifyConflictProposal(db, {
+        proposalId: proposals[0].id,
+        decision: 'deny' as unknown as 'ratify',
+        humanConfirmed: true,
+        spaceDir,
+      }),
+    ).toThrow(/decision/i);
+    expect(fs.readFileSync(fileA, 'utf8')).toBe(contentA);
+    expect(getConflicts(db, nodeA.id).length).toBe(0);
+
+    // Human ratifies -> writes structured conflict edge to source markdown (DIP-0004) + syncs edges table
     const ratified = ratifyConflictProposal(db, {
       proposalId: proposals[0].id,
       decision: 'ratify',
       humanConfirmed: true,
       rationaleOverride: 'Allowlist proxy and direct outbound egress are mutually exclusive',
-      reviewedBy: 'gregor',
+      reviewedBy: 'reviewer',
+      spaceDir,
     });
 
     expect(ratified.status).toBe('ratified');
     expect(ratified.writtenToFile).toBe(fileA);
-    expect(fs.readFileSync(fileA, 'utf8')).toContain(
-      'conflicts_with: [[Direct Outbound Access]] — Allowlist proxy and direct outbound egress are mutually exclusive',
-    );
+    expect(ratified.edgeInserted).toBe(true);
+    expect(fs.readFileSync(fileA, 'utf8')).toContain('conflicts_with');
+    expect(fs.readFileSync(fileA, 'utf8')).toContain('Allowlist proxy and direct outbound egress are mutually exclusive');
     expect(getConflicts(db, nodeA.id).length).toBe(1);
 
-    // Recompiling from markdown preserves the ratified conflict edge (DIP-0004 files are source of truth)
+    // H4: invalid state transition (ratified -> reject) MUST throw
+    expect(() =>
+      ratifyConflictProposal(db, {
+        proposalId: proposals[0].id,
+        decision: 'reject',
+        humanConfirmed: true,
+        reviewedBy: 'reviewer',
+        spaceDir,
+      }),
+    ).toThrow(/transition|already/i);
+
+    // Recompiling from markdown preserves the ratified conflict edge AND its valid_from date (no temporal drift)
     compileSpace({ dataRoot: root, space: 'personal', spaceDir });
     const afterRecompile = getConflicts(db, nodeA.id);
     expect(afterRecompile.length).toBe(1);
     expect(afterRecompile[0].otherTitle).toBe('Direct Outbound Access');
     expect(afterRecompile[0].rationale).toContain('mutually exclusive');
+    expect(afterRecompile[0].validFrom).toBeTruthy();
+    // Historical query before ratification date must NOT show the newly ratified conflict
+    expect(getConflicts(db, nodeA.id, { asOf: '2020-01-01' }).length).toBe(0);
 
     db.close();
     fs.rmSync(root, { recursive: true, force: true });
@@ -133,7 +161,8 @@ describe('P3: Candidate-conflict detection with mandatory human ratification gat
       proposalId: first[0].id,
       decision: 'reject',
       humanConfirmed: true,
-      reviewedBy: 'gregor',
+      reviewedBy: 'reviewer',
+      spaceDir,
     });
 
     // Source markdown untouched and 0 conflicts asserted
@@ -141,9 +170,135 @@ describe('P3: Candidate-conflict detection with mandatory human ratification gat
     expect(getConflicts(db, n1.id).length).toBe(0);
     expect(listConflictProposals(db, { status: 'rejected' }).length).toBe(1);
 
-    // Re-running proposeConflicts skips already-rejected pair
+    // C1: Recompile MUST preserve rejected proposals (no cascade wipe)
+    compileSpace({ dataRoot: root, space: 'personal', spaceDir });
+    expect(listConflictProposals(db, { status: 'rejected' }).length).toBe(1);
     const second = await proposeConflicts(db, { pairProvider: provider, judge });
     expect(second.length).toBe(0);
+
+    // C1 + DIP-0004: Deleting knowledge.db completely and rebuilding re-hydrates rejection from conflict-reviews.yaml
+    db.close();
+    const dbPath = path.join(spaceDir, '.datacore', 'knowledge.db');
+    fs.rmSync(dbPath, { force: true });
+    compileSpace({ dataRoot: root, space: 'personal', spaceDir });
+    const rebuiltDb = new Database(dbPath);
+    expect(listConflictProposals(rebuiltDb, { status: 'rejected' }).length).toBe(1);
+    const third = await proposeConflicts(rebuiltDb, { pairProvider: provider, judge });
+    expect(third.length).toBe(0);
+
+    rebuiltDb.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('preserves unambiguous target identity on duplicate titles, blocks stale writes, and validates Gemini JSON strictly (H4, M6, M8)', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'datacortex-p3-h4-'));
+    const spaceDir = path.join(root, '0-personal');
+    const zettelDir = path.join(spaceDir, '3-knowledge', 'zettel');
+    const pagesDir = path.join(spaceDir, '3-knowledge', 'pages');
+    fs.mkdirSync(zettelDir, { recursive: true });
+    fs.mkdirSync(pagesDir, { recursive: true });
+
+    const srcFile = path.join(zettelDir, 'source.md');
+    const dup1 = path.join(pagesDir, 'dup-first.md');
+    const dup2 = path.join(zettelDir, 'dup-second.md');
+    fs.writeFileSync(srcFile, `---\ntitle: Source Policy\n---\n\`\`\`\nunclosed fence sample\n`);
+    fs.writeFileSync(dup1, `---\ntitle: Shared Title\n---\nFirst note with shared title.\n`);
+    fs.writeFileSync(dup2, `---\ntitle: Shared Title\n---\nSecond note with shared title.\n`);
+
+    compileSpace({ dataRoot: root, space: 'personal', spaceDir });
+    const db = new Database(path.join(spaceDir, '.datacore', 'knowledge.db'));
+    const srcNode = db.prepare("SELECT id FROM graph_nodes WHERE path = ?").get(srcFile) as { id: string };
+    const dup2Node = db.prepare("SELECT id FROM graph_nodes WHERE path = ?").get(dup2) as { id: string };
+
+    const staged = await proposeConflicts(db, {
+      pairProvider: async () => [{ sourceId: srcNode.id, targetId: dup2Node.id, similarity: 0.9 }],
+      judge: async () => ({
+        isConflict: true,
+        confidence: 0.9,
+        rationale: 'Targets specifically dup-second',
+        judgeModel: 'mock',
+      }),
+    });
+    expect(staged).toHaveLength(1);
+
+    // H4: stale source file modification since discovery MUST block ratification
+    fs.writeFileSync(srcFile, `---\ntitle: Source Policy\n---\nModified externally!\n\`\`\`\nunclosed\n`);
+    expect(() =>
+      ratifyConflictProposal(db, {
+        proposalId: staged[0].id,
+        decision: 'ratify',
+        humanConfirmed: true,
+        spaceDir,
+      }),
+    ).toThrow(/stale|modified/i);
+
+    // Restore original content so SHA matches, then ratify -> must target dup2 unambiguously even with unclosed fence
+    fs.writeFileSync(srcFile, `---\ntitle: Source Policy\n---\n\`\`\`\nunclosed fence sample\n`);
+    ratifyConflictProposal(db, {
+      proposalId: staged[0].id,
+      decision: 'ratify',
+      humanConfirmed: true,
+      spaceDir,
+    });
+
+    compileSpace({ dataRoot: root, space: 'personal', spaceDir });
+    const conflicts = getConflicts(db, srcNode.id);
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0].otherId).toBe(dup2Node.id);
+
+    // M6: Gemini judge strictly validates boolean isConflict (rejects "false" string and null payload)
+    const badStringJudge = createGeminiConflictJudge({
+      apiKey: 'fake',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            candidates: [{ content: { parts: [{ text: '{"isConflict":"false","confidence":0.9,"rationale":"not conflict"}' }] } }],
+          }),
+          { status: 200 },
+        ),
+    });
+    const resStr = await badStringJudge(
+      { id: 'a', title: 'A', path: srcFile, relPath: 'a.md', content: 'A' },
+      { id: 'b', title: 'B', path: dup2, relPath: 'b.md', content: 'B' },
+      0.8,
+    );
+    expect(resStr.isConflict).toBe(false);
+
+    const nullJsonJudge = createGeminiConflictJudge({
+      apiKey: 'fake',
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({ candidates: [{ content: { parts: [{ text: 'null' }] } }] }),
+          { status: 200 },
+        ),
+    });
+    const resNull = await nullJsonJudge(
+      { id: 'a', title: 'A', path: srcFile, relPath: 'a.md', content: 'A' },
+      { id: 'b', title: 'B', path: dup2, relPath: 'b.md', content: 'B' },
+      0.8,
+    );
+    expect(resNull.isConflict).toBe(false);
+
+    // M8: Heuristic judge pairs opposing directives (srcPos vs tgtNeg, never two positives)
+    const heur = await defaultHeuristicConflictJudge(
+      {
+        id: 'a',
+        title: 'Cache Rule A',
+        path: srcFile,
+        relPath: 'a.md',
+        content: 'Systems must always persist cache state to local disk for durability.',
+      },
+      {
+        id: 'b',
+        title: 'Cache Rule B',
+        path: dup2,
+        relPath: 'b.md',
+        content: 'Services should run fast. Never persist cache state to local disk.',
+      },
+      0.85,
+    );
+    expect(heur.isConflict).toBe(true);
+    expect(heur.rationale).toContain('Never persist cache state');
 
     db.close();
     fs.rmSync(root, { recursive: true, force: true });

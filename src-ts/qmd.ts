@@ -1,9 +1,14 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type Database from 'better-sqlite3';
+import Database from 'better-sqlite3';
 import { createStore, type QMDStore } from '@tobilu/qmd';
 import { getConflicts, getNeighbors, type RelatedEdgeView } from './queries.js';
-import type { EpistemicTierCode } from './schema.js';
+import {
+  DEFAULT_SCAN_SUBDIRS,
+  hasGraphNodesTable,
+  writeFileAtomic,
+  type EpistemicTierCode,
+} from './schema.js';
 
 export interface QmdSearchHit {
   path: string;
@@ -33,26 +38,106 @@ export function getSpaceQmdDbPath(spaceDir: string): string {
   return path.join(spaceDir, '.datacore', 'qmd.sqlite');
 }
 
-export async function openSpaceQmdStore(spaceDir: string, collectionRoot?: string): Promise<QMDStore> {
+function getQmdCollectionsManifestPath(spaceDir: string): string {
+  return path.join(spaceDir, '.datacore', 'qmd-collections.json');
+}
+
+function collectionKeyForSubdir(subdir: string): string {
+  if (subdir === '3-knowledge') return 'knowledge';
+  return subdir.replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_+|_+$/g, '').toLowerCase() || 'notes';
+}
+
+function buildCollectionsConfig(
+  spaceDir: string,
+  collectionRoot?: string,
+): Record<string, { path: string; pattern: string }> {
+  if (collectionRoot) {
+    return {
+      knowledge: {
+        path: path.resolve(collectionRoot),
+        pattern: '**/*.md',
+      },
+    };
+  }
+  // Check persisted collection manifest so custom `--path` roots are NOT reset on query (M5)
+  const manifestPath = getQmdCollectionsManifestPath(spaceDir);
+  if (fs.existsSync(manifestPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+        collections?: Record<string, { path: string; pattern: string }>;
+      };
+      if (parsed?.collections && Object.keys(parsed.collections).length > 0) {
+        return parsed.collections;
+      }
+    } catch {
+      // fall through to default discovery
+    }
+  }
+
+  // Align QMD corpus with compiler's DEFAULT_SCAN_SUBDIRS (M5)
+  const collections: Record<string, { path: string; pattern: string }> = {};
+  for (const sub of DEFAULT_SCAN_SUBDIRS) {
+    const full = path.join(spaceDir, sub);
+    if (fs.existsSync(full) && fs.statSync(full).isDirectory()) {
+      collections[collectionKeyForSubdir(sub)] = {
+        path: full,
+        pattern: '**/*.md',
+      };
+    }
+  }
+  if (Object.keys(collections).length === 0) {
+    collections.knowledge = {
+      path: path.join(spaceDir, '3-knowledge'),
+      pattern: '**/*.md',
+    };
+  }
+  return collections;
+}
+
+export async function openSpaceQmdStore(
+  spaceDir: string,
+  collectionRoot?: string,
+): Promise<{ store: QMDStore; collections: Record<string, { path: string; pattern: string }> }> {
   const dbPath = getSpaceQmdDbPath(spaceDir);
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
-  const root = collectionRoot ?? path.join(spaceDir, '3-knowledge');
-  return createStore({
+  const collections = buildCollectionsConfig(spaceDir, collectionRoot);
+  if (collectionRoot) {
+    writeFileAtomic(
+      getQmdCollectionsManifestPath(spaceDir),
+      JSON.stringify({ collections }, null, 2),
+    );
+  }
+  const store = await createStore({
     dbPath,
-    config: {
-      collections: {
-        knowledge: {
-          path: root,
-          pattern: '**/*.md',
-        },
-      },
-    },
+    config: { collections },
   });
+  return { store, collections };
+}
+
+function countRemainingUnembeddedHashes(qmdDbPath: string): number {
+  if (!fs.existsSync(qmdDbPath)) return 0;
+  let db: Database.Database | null = null;
+  try {
+    db = new Database(qmdDbPath, { readonly: true });
+    const row = db
+      .prepare(`
+        SELECT COUNT(DISTINCT d.hash) AS n
+        FROM documents d
+        LEFT JOIN content_vectors cv ON cv.hash = d.hash
+        WHERE d.active = 1 AND cv.hash IS NULL
+      `)
+      .get() as { n: number } | undefined;
+    return row?.n ?? 0;
+  } catch {
+    return 0;
+  } finally {
+    db?.close();
+  }
 }
 
 export async function indexSpaceWithQmd(
   spaceDir: string,
-  opts: { embed?: boolean; collectionRoot?: string } = {},
+  opts: { embed?: boolean; collectionRoot?: string; maxEmbedPasses?: number } = {},
 ): Promise<{
   dbPath: string;
   indexed: number;
@@ -60,34 +145,89 @@ export async function indexSpaceWithQmd(
   unchanged: number;
   needsEmbedding: number;
   embeddedChunks?: number;
+  remainingToEmbed?: number;
+  complete?: boolean;
+  passesRun?: number;
 }> {
-  const store = await openSpaceQmdStore(spaceDir, opts.collectionRoot);
+  const maxPasses =
+    opts.maxEmbedPasses && Number.isFinite(opts.maxEmbedPasses) && opts.maxEmbedPasses >= 1
+      ? Math.floor(opts.maxEmbedPasses)
+      : 1;
+
+  const { store } = await openSpaceQmdStore(spaceDir, opts.collectionRoot);
+  let upd: Awaited<ReturnType<QMDStore['update']>>;
+  let totalEmbeddedChunks = 0;
+  let passesRun = 0;
+  const dbPath = store.dbPath;
+
   try {
-    const upd = await store.update();
-    let embeddedChunks: number | undefined;
+    upd = await store.update();
     if (opts.embed) {
       const emb = await store.embed();
-      embeddedChunks = emb.chunksEmbedded;
+      totalEmbeddedChunks += emb.chunksEmbedded;
+      passesRun = 1;
     }
-    return {
-      dbPath: store.dbPath,
-      indexed: upd.indexed,
-      updated: upd.updated,
-      unchanged: upd.unchanged,
-      needsEmbedding: upd.needsEmbedding,
-      embeddedChunks,
-    };
   } finally {
     await store.close();
   }
+
+  // M9: If QMD hit its internal 30-min session timeout and caller requested multiple passes,
+  // open a fresh store session per pass until remaining unembedded hashes reach 0 or maxPasses.
+  let remainingToEmbed: number | undefined;
+  if (opts.embed) {
+    remainingToEmbed = countRemainingUnembeddedHashes(dbPath);
+    while (remainingToEmbed > 0 && passesRun < maxPasses) {
+      const before = remainingToEmbed;
+      const next = await openSpaceQmdStore(spaceDir, opts.collectionRoot);
+      try {
+        const emb = await next.store.embed();
+        totalEmbeddedChunks += emb.chunksEmbedded;
+        passesRun++;
+      } finally {
+        await next.store.close();
+      }
+      remainingToEmbed = countRemainingUnembeddedHashes(dbPath);
+      if (remainingToEmbed >= before) break; // guard against non-progressing loop
+    }
+  }
+
+  return {
+    dbPath,
+    indexed: upd.indexed,
+    updated: upd.updated,
+    unchanged: upd.unchanged,
+    needsEmbedding: upd.needsEmbedding,
+    ...(opts.embed
+      ? {
+          embeddedChunks: totalEmbeddedChunks,
+          remainingToEmbed,
+          complete: remainingToEmbed === 0,
+          passesRun,
+        }
+      : {}),
+  };
 }
 
-function resolveQmdFilePath(rawPath: string, spaceDir: string): string {
+function resolveQmdFilePath(
+  rawPath: string,
+  spaceDir: string,
+  collections: Record<string, { path: string; pattern: string }>,
+): string {
   if (path.isAbsolute(rawPath) && fs.existsSync(rawPath)) return rawPath;
-  // QMD returns qmd://knowledge/<rel> or <rel>
+  const uriMatch = rawPath.match(/^qmd:\/\/([^/]+)\/(.+)$/);
+  if (uriMatch) {
+    const [, colName, rel] = uriMatch;
+    const colRoot = collections[colName]?.path;
+    if (colRoot) {
+      const p = path.join(colRoot, rel);
+      if (fs.existsSync(p)) return p;
+    }
+  }
   const stripped = rawPath.replace(/^qmd:\/\/[^/]+\//, '');
-  const candidate = path.join(spaceDir, '3-knowledge', stripped);
-  if (fs.existsSync(candidate)) return candidate;
+  for (const col of Object.values(collections)) {
+    const candidate = path.join(col.path, stripped);
+    if (fs.existsSync(candidate)) return candidate;
+  }
   const candidateSpace = path.join(spaceDir, stripped);
   if (fs.existsSync(candidateSpace)) return candidateSpace;
   return rawPath;
@@ -103,12 +243,12 @@ export async function querySpaceQmd(
 
   const limit = opts.limit ?? 10;
   const mode = opts.mode ?? 'hybrid';
-  const store = await openSpaceQmdStore(spaceDir);
+  const { store, collections } = await openSpaceQmdStore(spaceDir);
   try {
     if (mode === 'lex') {
       const hits = await store.searchLex(query, { limit });
       return hits.map((h) => ({
-        path: resolveQmdFilePath(h.filepath, spaceDir),
+        path: resolveQmdFilePath(h.filepath, spaceDir, collections),
         score: h.score,
         snippet: h.body?.slice(0, 300) ?? '',
         title: h.title,
@@ -117,7 +257,7 @@ export async function querySpaceQmd(
     if (mode === 'vector') {
       const hits = await store.searchVector(query, { limit });
       return hits.map((h) => ({
-        path: resolveQmdFilePath(h.filepath, spaceDir),
+        path: resolveQmdFilePath(h.filepath, spaceDir, collections),
         score: h.score,
         snippet: h.body?.slice(0, 300) ?? '',
         title: h.title,
@@ -125,7 +265,7 @@ export async function querySpaceQmd(
     }
     const hits = await store.search({ query, limit, rerank: opts.rerank ?? true });
     return hits.map((h) => ({
-      path: resolveQmdFilePath(h.file, spaceDir),
+      path: resolveQmdFilePath(h.file, spaceDir, collections),
       score: h.score,
       snippet: h.bestChunk?.slice(0, 300) ?? h.body?.slice(0, 300) ?? '',
       title: h.title,
@@ -136,9 +276,32 @@ export async function querySpaceQmd(
 }
 
 /**
+ * Sanitize free-form user query for SQLite FTS5 MATCH so hyphens, quotes, colons,
+ * or boolean operators never trigger silent syntax errors (M5).
+ */
+export function sanitizeFts5Query(raw: string): string {
+  const tokens = raw
+    .replace(/["'*:^()[\]{}]/g, ' ')
+    .split(/[^a-zA-Z0-9_]+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 2);
+  if (tokens.length === 0) return '';
+  return tokens.map((t) => `"${t}"`).join(' AND ');
+}
+
+function safeRealpath(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+/**
  * Hybrid retrieval: QMD recall -> deterministic graph traversal enrichment.
  * Never replaces graph traversal with vectors; attaches epistemic tier,
  * 1-hop typed edges, and active conflict alerts to every retrieved hit.
+ * Safe on legacy-only databases without compiled `graph_nodes` (H5).
  */
 export async function hybridSearch(opts: {
   query: string;
@@ -168,39 +331,98 @@ export async function hybridSearch(opts: {
 
   // Fallback to SQLite files_fts if QMD index does not exist yet
   if (rawHits.length === 0 && !opts.qmdSearch) {
-    try {
-      const ftsRows = opts.db
-        .prepare(`
-          SELECT f.path, f.title, snippet(files_fts, 1, '', '', '...', 32) AS snippet
-          FROM files_fts
-          JOIN files f ON files_fts.rowid = f.rowid
-          WHERE files_fts MATCH ?
-          ORDER BY rank
-          LIMIT ?
-        `)
-        .all(opts.query, limit) as Array<{ path: string; title: string; snippet: string }>;
-      if (ftsRows.length > 0) {
-        engine = 'fts5-fallback';
-        rawHits = ftsRows.map((r, i) => ({
-          path: r.path,
-          title: r.title,
-          score: Number((1 / (i + 1)).toFixed(3)),
-          snippet: r.snippet,
-        }));
+    const safeQuery = sanitizeFts5Query(opts.query);
+    if (safeQuery) {
+      try {
+        const ftsRows = opts.db
+          .prepare(`
+            SELECT f.path, f.title, snippet(files_fts, 1, '', '', '...', 32) AS snippet
+            FROM files_fts
+            JOIN files f ON files_fts.rowid = f.rowid
+            WHERE files_fts MATCH ?
+            ORDER BY rank
+            LIMIT ?
+          `)
+          .all(safeQuery, limit) as Array<{ path: string; title: string; snippet: string }>;
+        if (ftsRows.length > 0) {
+          engine = 'fts5-fallback';
+          rawHits = ftsRows.map((r, i) => ({
+            path: r.path,
+            title: r.title,
+            score: Number((1 / (i + 1)).toFixed(3)),
+            snippet: r.snippet,
+          }));
+        }
+      } catch {
+        // files_fts may not exist in a graph-only DB
       }
-    } catch {
-      // files_fts may not exist in a graph-only DB
     }
+  }
+
+  // H5: Guard graph enrichment so uncompiled/legacy DBs return clean hits instead of crashing
+  const graphAvailable = hasGraphNodesTable(opts.db);
+  if (!graphAvailable) {
+    return {
+      query: opts.query,
+      engine,
+      results: rawHits.slice(0, limit).map((hit) => ({
+        nodeId: null,
+        title: hit.title ?? path.basename(hit.path, '.md'),
+        path: hit.path,
+        score: hit.score,
+        snippet: hit.snippet,
+        epistemicTier: null,
+        conflicts: [],
+        relatedEdges: [],
+      })),
+    };
   }
 
   const nodeLookup = opts.db.prepare(
     'SELECT id, title, path, epistemic_tier FROM graph_nodes WHERE path = ? LIMIT 1',
   );
 
-  const results: HybridResult[] = rawHits.slice(0, limit).map((hit) => {
-    const node = nodeLookup.get(hit.path) as
+  // Lazy realpath fallback index only if a direct path lookup misses (handles /var vs /private/var symlinks)
+  let realpathIndex: Map<
+    string,
+    { id: string; title: string; path: string; epistemic_tier: EpistemicTierCode | null }
+  > | null = null;
+
+  const findNodeByPath = (
+    hitPath: string,
+  ): { id: string; title: string; path: string; epistemic_tier: EpistemicTierCode | null } | undefined => {
+    const direct = nodeLookup.get(hitPath) as
       | { id: string; title: string; path: string; epistemic_tier: EpistemicTierCode | null }
       | undefined;
+    if (direct) return direct;
+
+    const hitReal = safeRealpath(hitPath);
+    if (hitReal !== hitPath) {
+      const realHit = nodeLookup.get(hitReal) as
+        | { id: string; title: string; path: string; epistemic_tier: EpistemicTierCode | null }
+        | undefined;
+      if (realHit) return realHit;
+    }
+
+    if (!realpathIndex) {
+      realpathIndex = new Map();
+      const all = opts.db
+        .prepare('SELECT id, title, path, epistemic_tier FROM graph_nodes')
+        .all() as Array<{
+        id: string;
+        title: string;
+        path: string;
+        epistemic_tier: EpistemicTierCode | null;
+      }>;
+      for (const n of all) {
+        realpathIndex.set(safeRealpath(n.path), n);
+      }
+    }
+    return realpathIndex.get(hitReal);
+  };
+
+  const results: HybridResult[] = rawHits.slice(0, limit).map((hit) => {
+    const node = findNodeByPath(hit.path);
 
     if (!node) {
       return {

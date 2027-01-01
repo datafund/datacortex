@@ -1,13 +1,22 @@
 import type Database from 'better-sqlite3';
-import { LINEAGE_EDGE_TYPES, type EdgeType } from './schema.js';
+import { LINEAGE_EDGE_TYPES, normalizeIsoDate, type EdgeType } from './schema.js';
 import { buildNodeLookupIndex, suggestRepair, type ResolvableNode } from './resolver.js';
 
 export interface TemporalOptions {
   asOf?: string;
 }
 
+function localTodayIso(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 /**
  * GateMem deletion-honoring temporal validity filter.
+ * Normalizes ISO timestamps to YYYY-MM-DD before comparison.
  * An edge is active at `asOf` iff (valid_from IS NULL OR valid_from <= asOf)
  * AND (valid_until IS NULL OR valid_until >= asOf).
  */
@@ -16,16 +25,22 @@ export function isTemporallyActive(
   validUntil: string | null,
   asOf?: string,
 ): boolean {
-  const refDate = asOf ?? new Date().toISOString().slice(0, 10);
-  if (validFrom && validFrom > refDate) return false;
-  if (validUntil && validUntil < refDate) return false;
+  const refDate = normalizeIsoDate(asOf) ?? localTodayIso();
+  const fromDate = normalizeIsoDate(validFrom);
+  const untilDate = normalizeIsoDate(validUntil);
+  if (fromDate && fromDate > refDate) return false;
+  if (untilDate && untilDate < refDate) return false;
   return true;
 }
 
 export function resolveNodeId(db: Database.Database, nodeIdOrTitle: string): string | null {
   const exact = db
-    .prepare('SELECT id FROM graph_nodes WHERE id = ? OR LOWER(title) = LOWER(?) OR LOWER(stem) = LOWER(?) OR path = ? LIMIT 1')
-    .get(nodeIdOrTitle, nodeIdOrTitle, nodeIdOrTitle, nodeIdOrTitle) as { id: string } | undefined;
+    .prepare(
+      'SELECT id FROM graph_nodes WHERE id = ? OR LOWER(title) = LOWER(?) OR LOWER(stem) = LOWER(?) OR path = ? OR LOWER(rel_path) = LOWER(?) LIMIT 1',
+    )
+    .get(nodeIdOrTitle, nodeIdOrTitle, nodeIdOrTitle, nodeIdOrTitle, nodeIdOrTitle) as
+    | { id: string }
+    | undefined;
   return exact?.id ?? null;
 }
 
@@ -87,26 +102,30 @@ export function getLineage(
     locator: string | null;
   }
 
-  const visited = new Set<string>([startId]);
-  const queue: Array<{ id: string; depth: number }> = [{ id: startId, depth: 0 }];
   const hops: LineageHop[] = [];
   const seenEdges = new Set<string>();
 
-  while (queue.length > 0) {
-    const current = queue.shift()!;
-    if (current.depth >= maxDepth) continue;
+  // M4: Run outbound (ancestors/dependencies) and inbound (descendants) as separate BFS passes
+  // so `direction: 'both'` never zig-zags across unrelated siblings.
+  const traverse = (dir: 'outbound' | 'inbound'): void => {
+    const visited = new Set<string>([startId]);
+    const queue: Array<{ id: string; depth: number }> = [{ id: startId, depth: 0 }];
+    const stmt = dir === 'outbound' ? outStmt : inStmt;
 
-    if (direction === 'outbound' || direction === 'both') {
-      const rows = outStmt.all(current.id) as EdgeRow[];
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      if (current.depth >= maxDepth) continue;
+
+      const rows = stmt.all(current.id) as EdgeRow[];
       for (const r of rows) {
         if (!lineageSet.has(r.edge_type)) continue;
         if (!isTemporallyActive(r.valid_from, r.valid_until, opts.asOf)) continue;
-        const ek = `${r.source_id}->${r.target_id}:${r.edge_type}`;
+        const ek = `${dir}:${r.source_id}->${r.target_id}:${r.edge_type}`;
         if (seenEdges.has(ek)) continue;
         seenEdges.add(ek);
         hops.push({
           depth: current.depth + 1,
-          direction: 'outbound',
+          direction: dir,
           sourceId: r.source_id,
           sourceTitle: r.source_title,
           targetId: r.target_id,
@@ -118,42 +137,17 @@ export function getLineage(
           sourceUrl: r.source_url,
           locator: r.locator,
         });
-        if (!visited.has(r.target_id)) {
-          visited.add(r.target_id);
-          queue.push({ id: r.target_id, depth: current.depth + 1 });
+        const nextId = dir === 'outbound' ? r.target_id : r.source_id;
+        if (!visited.has(nextId)) {
+          visited.add(nextId);
+          queue.push({ id: nextId, depth: current.depth + 1 });
         }
       }
     }
+  };
 
-    if (direction === 'inbound' || direction === 'both') {
-      const rows = inStmt.all(current.id) as EdgeRow[];
-      for (const r of rows) {
-        if (!lineageSet.has(r.edge_type)) continue;
-        if (!isTemporallyActive(r.valid_from, r.valid_until, opts.asOf)) continue;
-        const ek = `${r.source_id}->${r.target_id}:${r.edge_type}`;
-        if (seenEdges.has(ek)) continue;
-        seenEdges.add(ek);
-        hops.push({
-          depth: current.depth + 1,
-          direction: 'inbound',
-          sourceId: r.source_id,
-          sourceTitle: r.source_title,
-          targetId: r.target_id,
-          targetTitle: r.target_title,
-          edgeType: r.edge_type,
-          rationale: r.rationale,
-          validFrom: r.valid_from,
-          validUntil: r.valid_until,
-          sourceUrl: r.source_url,
-          locator: r.locator,
-        });
-        if (!visited.has(r.source_id)) {
-          visited.add(r.source_id);
-          queue.push({ id: r.source_id, depth: current.depth + 1 });
-        }
-      }
-    }
-  }
+  if (direction === 'outbound' || direction === 'both') traverse('outbound');
+  if (direction === 'inbound' || direction === 'both') traverse('inbound');
 
   return hops;
 }
@@ -312,7 +306,7 @@ export interface LinkHealthReport {
 
 export function getLinkHealth(
   db: Database.Database,
-  opts: { topOrphans?: number; topUnresolved?: number } = {},
+  opts: { topOrphans?: number; topUnresolved?: number; asOf?: string } = {},
 ): LinkHealthReport {
   const topOrphans = opts.topOrphans ?? 50;
   const topUnresolved = opts.topUnresolved ?? 50;
@@ -327,19 +321,25 @@ export function getLinkHealth(
   ).n;
   const unresolvedEdges = totalEdges - resolvedEdges;
 
-  // Single-pass connected sets (avoids correlated NOT EXISTS O(N*E) scans)
-  const hasOut = new Set(
-    (db.prepare('SELECT DISTINCT source_id FROM edges WHERE resolved = 1').all() as Array<{ source_id: string }>).map(
-      (r) => r.source_id,
-    ),
-  );
-  const hasIn = new Set(
-    (
-      db
-        .prepare('SELECT DISTINCT target_id FROM edges WHERE resolved = 1 AND target_id IS NOT NULL')
-        .all() as Array<{ target_id: string }>
-    ).map((r) => r.target_id),
-  );
+  // Single-pass connected sets excluding self-loops and temporally expired edges
+  const hasOut = new Set<string>();
+  const hasIn = new Set<string>();
+  const activeResolved = db
+    .prepare(
+      'SELECT source_id, target_id, valid_from, valid_until FROM edges WHERE resolved = 1 AND target_id IS NOT NULL AND source_id != target_id',
+    )
+    .all() as Array<{
+    source_id: string;
+    target_id: string;
+    valid_from: string | null;
+    valid_until: string | null;
+  }>;
+
+  for (const r of activeResolved) {
+    if (!isTemporallyActive(r.valid_from, r.valid_until, opts.asOf)) continue;
+    hasOut.add(r.source_id);
+    hasIn.add(r.target_id);
+  }
 
   const allNodeRows = db
     .prepare(
@@ -367,13 +367,14 @@ export function getLinkHealth(
     if (!inOk && !outOk) orphanRows.push(n);
   }
 
+  // Group unresolved targets case-insensitively
   const unresRows = db
     .prepare(`
-      SELECT target_raw, COUNT(*) AS cnt
+      SELECT MIN(target_raw) AS target_raw, COUNT(*) AS cnt
       FROM edges
       WHERE resolved = 0
-      GROUP BY target_raw
-      ORDER BY cnt DESC, target_raw ASC
+      GROUP BY LOWER(target_raw)
+      ORDER BY cnt DESC, LOWER(target_raw) ASC
       LIMIT ?
     `)
     .all(topUnresolved) as Array<{ target_raw: string; cnt: number }>;

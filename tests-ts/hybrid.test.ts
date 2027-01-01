@@ -82,4 +82,34 @@ Mesh VPN connecting fleet hosts securely.
     db.close();
     fs.rmSync(root, { recursive: true, force: true });
   });
+
+  it('falls back cleanly to legacy files_fts on uncompiled DBs without graph_nodes and handles hyphenated queries (H5, M5)', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'datacortex-legacy-fts-'));
+    const spaceDir = path.join(root, '0-personal');
+    fs.mkdirSync(path.join(spaceDir, '.datacore'), { recursive: true });
+    const dbPath = path.join(spaceDir, '.datacore', 'knowledge.db');
+
+    const db = new Database(dbPath);
+    db.exec(`
+      CREATE TABLE files (id TEXT PRIMARY KEY, path TEXT NOT NULL, title TEXT NOT NULL);
+      CREATE VIRTUAL TABLE files_fts USING fts5(title, content);
+      INSERT INTO files (rowid, id, path, title) VALUES (1, 'f1', '/tmp/egress-proxy.md', 'Egress Proxy');
+      INSERT INTO files_fts (rowid, title, content) VALUES (1, 'Egress Proxy', 'Allowlisted egress-proxy setup for agents');
+    `);
+
+    const res = await hybridSearch({
+      query: 'egress-proxy',
+      db,
+      spaceDir,
+      limit: 5,
+    });
+
+    expect(res.engine).toBe('fts5-fallback');
+    expect(res.results.length).toBe(1);
+    expect(res.results[0].title).toBe('Egress Proxy');
+    expect(res.results[0].nodeId).toBeNull();
+
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
 });

@@ -45,7 +45,7 @@ requires: [[SQLite FTS5]] — needed for deterministic BM25 fallback
 implements: [[Issue 627|Typed Edges Spec]] — adds rationale and temporal fields
 
 Prose saying this requires [[Prose Mention]] stays related.
-Cross-space reference: [PLUR Thesis](../../5-plur/3-knowledge/pages/meta-layer-thesis.md).
+Cross-space reference: [Architecture Thesis](../../1-team/3-knowledge/pages/architecture-thesis.md).
 Hashtags like #architecture and #knowledge-graph stay in tags, not edges.
 
 \`\`\`markdown
@@ -116,7 +116,7 @@ conflicts_with: [[Inside Code Fence]] — must be ignored
     // Cross-space relative markdown link captured with markdown-link syntax
     const cross = parsed.edges.find((e) => e.syntax === 'markdown-link');
     expect(cross).toBeDefined();
-    expect(cross?.target).toBe('../../5-plur/3-knowledge/pages/meta-layer-thesis.md');
+    expect(cross?.target).toBe('../../1-team/3-knowledge/pages/architecture-thesis.md');
     expect(cross?.isCrossSpace).toBe(true);
   });
 
@@ -131,5 +131,73 @@ Body text.
     const parsed = parseNote('/tmp/study.md', md);
     expect(parsed.epistemicTier).toBe('T1');
     expect(parsed.edges).toHaveLength(0);
+  });
+
+  it('does not fabricate typed edges from rationale wikilinks and preserves full rationale (H3)', () => {
+    const md = `---
+title: Policy Note
+---
+conflicts_with: [[Target B]] — see [[Evidence Note]] for details
+`;
+    const parsed = parseNote('/tmp/policy.md', md);
+    const conflicts = parsed.edges.filter((e) => e.type === 'conflicts_with');
+    expect(conflicts).toHaveLength(1);
+    expect(conflicts[0].target).toBe('Target B');
+    expect(conflicts[0].rationale).toBe('see [[Evidence Note]] for details');
+    expect(parsed.edges.find((e) => e.target === 'Evidence Note' && e.type === 'conflicts_with')).toBeUndefined();
+  });
+
+  it('preserves distinct relation types and disjoint temporal intervals to the same target (H3)', () => {
+    const md = `---
+title: Multi-Relation Note
+edges:
+  - target: "[[Target B]]"
+    type: conflicts_with
+    rationale: "Early incompatibility"
+    valid_from: "2025-01-01T00:00:00Z"
+    valid_until: "2025-06-01"
+  - target: "[[Target B]]"
+    type: conflicts_with
+    rationale: "Renewed incompatibility"
+    valid_from: "2026-01-01"
+---
+extends: [[Target B]] — builds on core interface
+conflicts_with: [[Target B]] — disagrees on locking model
+`;
+    const parsed = parseNote('/tmp/multi.md', md);
+    const targetBEdges = parsed.edges.filter((e) => e.target === 'Target B');
+    expect(targetBEdges.some((e) => e.type === 'extends')).toBe(true);
+    const conflictEdges = targetBEdges.filter((e) => e.type === 'conflicts_with');
+    expect(conflictEdges.length).toBeGreaterThanOrEqual(2);
+    // Quoted ISO timestamp normalized to YYYY-MM-DD (M7)
+    expect(conflictEdges.find((e) => e.rationale === 'Early incompatibility')?.validFrom).toBe('2025-01-01');
+  });
+
+  it('ignores nested code fences, inline code, embeds, URL fragments, and handles empty frontmatter (H3)', () => {
+    const md = `---
+---
+
+Real link [[Real Target]] and inline \`[[InlineCode]]\` and embed ![[diagram.png]].
+See https://example.org/docs#architecture-section for details.
+
+\`\`\`\`markdown
+\`\`\`
+conflicts_with: [[Nested Fence Fake]] — must never be parsed
+\`\`\`
+conflicts_with: [[Still Inside Four Backticks]] — also ignored
+\`\`\`\`
+
+---
+Footer after horizontal rule [[Footer Target]]
+`;
+    const parsed = parseNote('/tmp/edge-cases.md', md);
+    const targets = parsed.edges.map((e) => e.target);
+    expect(targets).toContain('Real Target');
+    expect(targets).toContain('Footer Target');
+    expect(targets).not.toContain('InlineCode');
+    expect(targets).not.toContain('diagram.png');
+    expect(targets).not.toContain('Nested Fence Fake');
+    expect(targets).not.toContain('Still Inside Four Backticks');
+    expect(parsed.tags).not.toContain('architecture-section');
   });
 });

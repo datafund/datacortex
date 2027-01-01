@@ -1,8 +1,15 @@
 #!/usr/bin/env node
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import Database from 'better-sqlite3';
-import { discoverSpaces, ensureGraphSchema, VALID_EDGE_TYPE_SET, type EdgeType } from './schema.js';
+import {
+  discoverSpaces,
+  ensureGraphSchema,
+  hasGraphNodesTable,
+  VALID_EDGE_TYPE_SET,
+  type EdgeType,
+} from './schema.js';
 import { compileSpace } from './compiler.js';
 import { getBacklinks, getConflicts, getLineage, getLinkHealth } from './queries.js';
 import { hybridSearch, indexSpaceWithQmd } from './qmd.js';
@@ -19,6 +26,25 @@ import {
 } from './conflicts_propose.js';
 import { suggestLinks } from './suggest_links.js';
 
+const READONLY_COMMANDS = new Set([
+  'health',
+  'conflicts-list',
+  'search-edges',
+  'suggest-links',
+  'lineage',
+  'conflicts',
+  'backlinks',
+  'search',
+]);
+
+const WRITE_COMMANDS = new Set([
+  'embed-edges',
+  'conflicts-propose',
+  'conflicts-ratify',
+]);
+
+const ALL_COMMANDS = new Set(['compile', 'qmd-index', ...READONLY_COMMANDS, ...WRITE_COMMANDS]);
+
 function getDataRoot(): string {
   return process.env.DATACORE_ROOT ?? path.join(os.homedir(), 'Data');
 }
@@ -28,15 +54,29 @@ function getArg(args: string[], flag: string): string | undefined {
   return idx >= 0 && idx + 1 < args.length ? args[idx + 1] : undefined;
 }
 
+function parsePositiveInt(raw: string | undefined, fallback: number, flagName: string): number {
+  if (raw === undefined) return fallback;
+  const val = Number(raw);
+  if (!Number.isInteger(val) || val < 1) {
+    console.error(`Invalid ${flagName} value '${raw}': expected a positive integer.`);
+    process.exit(1);
+  }
+  return val;
+}
+
+function parseUnitFloat(raw: string | undefined, fallback: number, flagName: string): number {
+  if (raw === undefined) return fallback;
+  const val = Number(raw);
+  if (!Number.isFinite(val) || val < 0 || val > 1) {
+    console.error(`Invalid ${flagName} value '${raw}': expected a number between 0 and 1.`);
+    process.exit(1);
+  }
+  return val;
+}
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const cmd = args[0];
-  const space = getArg(args, '--space') ?? 'personal';
-  const asOf = getArg(args, '--as-of');
-  const limit = Number(getArg(args, '--limit') ?? '10');
-  const dataRoot = getDataRoot();
-  const spaces = discoverSpaces(dataRoot);
-  const spaceInfo = spaces[space];
 
   if (!cmd || cmd === '--help' || cmd === '-h') {
     console.log(
@@ -54,13 +94,26 @@ async function main(): Promise<void> {
         '  search-edges <query>           P2: Semantic relation search over embedded edges',
         '  conflicts-propose              P3: Stage pending candidate conflicts (never auto-asserts)',
         '  conflicts-list [--status X]    P3: List conflict proposals (pending|ratified|rejected|all)',
-        '  conflicts-ratify <id>          P3: Ratify/reject proposal (requires --human-confirmed)',
+        '  conflicts-ratify <id>          P3: CLI-only human gate (requires --human-confirmed)',
         '  suggest-links <notePath>       #625: Read-only outbound + inbound MOC link suggestions',
-        'Options: --space <key> --as-of YYYY-MM-DD --limit N --mode hybrid|lex|vector',
+        'Options: --space <key> --as-of YYYY-MM-DD --limit N --mode hybrid|lex|vector --max-passes N',
       ].join('\n'),
     );
     return;
   }
+
+  // M2: Validate command BEFORE opening or creating any SQLite database
+  if (!ALL_COMMANDS.has(cmd)) {
+    console.error(`Unknown command '${cmd}'. Run with --help for usage.`);
+    process.exit(1);
+  }
+
+  const space = getArg(args, '--space') ?? 'personal';
+  const asOf = getArg(args, '--as-of');
+  const limit = parsePositiveInt(getArg(args, '--limit'), 10, '--limit');
+  const dataRoot = getDataRoot();
+  const spaces = discoverSpaces(dataRoot);
+  const spaceInfo = spaces[space];
 
   if (!spaceInfo) {
     console.error(`Unknown space '${space}'. Available: ${Object.keys(spaces).join(', ')}`);
@@ -76,17 +129,36 @@ async function main(): Promise<void> {
   if (cmd === 'qmd-index') {
     const embed = args.includes('--embed');
     const collectionRoot = getArg(args, '--path');
-    const res = await indexSpaceWithQmd(spaceInfo.spaceDir, { embed, collectionRoot });
+    const maxEmbedPasses = parsePositiveInt(getArg(args, '--max-passes'), 1, '--max-passes');
+    const res = await indexSpaceWithQmd(spaceInfo.spaceDir, {
+      embed,
+      collectionRoot,
+      maxEmbedPasses,
+    });
     console.log(JSON.stringify(res, null, 2));
     return;
   }
 
-  const db = new Database(spaceInfo.dbPath, { readonly: false });
-  ensureGraphSchema(db);
+  const isReadOnly = READONLY_COMMANDS.has(cmd);
+  if (isReadOnly && !fs.existsSync(spaceInfo.dbPath)) {
+    console.error(`Knowledge DB not found at ${spaceInfo.dbPath}. Run 'compile' first.`);
+    process.exit(1);
+  }
+
+  const db = new Database(spaceInfo.dbPath, { readonly: isReadOnly });
+  db.pragma('busy_timeout = 5000');
+  if (!isReadOnly) {
+    db.pragma('foreign_keys = ON');
+    ensureGraphSchema(db);
+  }
 
   try {
     if (cmd === 'health') {
-      const report = getLinkHealth(db, { topOrphans: limit, topUnresolved: limit });
+      if (!hasGraphNodesTable(db)) {
+        console.error('Compiled graph not built yet. Run compile first.');
+        process.exit(1);
+      }
+      const report = getLinkHealth(db, { topOrphans: limit, topUnresolved: limit, asOf });
       console.log(JSON.stringify(report, null, 2));
       return;
     }
@@ -95,7 +167,8 @@ async function main(): Promise<void> {
       const onlyTyped = args.includes('--typed-only');
       const onlyResolved = args.includes('--resolved-only');
       const force = args.includes('--force');
-      const maxEdges = getArg(args, '--max-edges') ? Number(getArg(args, '--max-edges')) : undefined;
+      const maxEdgesRaw = getArg(args, '--max-edges');
+      const maxEdges = maxEdgesRaw !== undefined ? parsePositiveInt(maxEdgesRaw, 1, '--max-edges') : undefined;
       const embedder = await createLocalGgufEmbedder();
       try {
         const res = await compileEdgeEmbeddings(db, embedder, {
@@ -112,14 +185,20 @@ async function main(): Promise<void> {
     }
 
     if (cmd === 'conflicts-propose') {
-      const minSim = Number(getArg(args, '--min-similarity') ?? '0.72');
-      const minConf = Number(getArg(args, '--min-confidence') ?? '0.5');
+      const minSim = parseUnitFloat(getArg(args, '--min-similarity'), 0.72, '--min-similarity');
+      const minConf = parseUnitFloat(getArg(args, '--min-confidence'), 0.5, '--min-confidence');
       const judgeKind = getArg(args, '--judge') ?? 'heuristic';
+      if (judgeKind !== 'heuristic' && judgeKind !== 'gemini') {
+        console.error(`Invalid --judge '${judgeKind}'. Expected 'heuristic' or 'gemini'.`);
+        process.exit(1);
+      }
       let judge;
       if (judgeKind === 'gemini') {
         const apiKey = process.env.GEMINI_API_KEY ?? '';
         if (!apiKey.trim()) {
-          console.error('GEMINI_API_KEY environment variable is required for --judge gemini (supply via `creds get gemini-api-key`).');
+          console.error(
+            'GEMINI_API_KEY environment variable is required for --judge gemini (supply via `creds get gemini-api-key`).',
+          );
           process.exit(1);
         }
         judge = createGeminiConflictJudge({
@@ -139,7 +218,12 @@ async function main(): Promise<void> {
     }
 
     if (cmd === 'conflicts-list') {
-      const status = (getArg(args, '--status') as 'pending' | 'ratified' | 'rejected' | 'all' | undefined) ?? 'pending';
+      const statusRaw = getArg(args, '--status') ?? 'pending';
+      if (!['pending', 'ratified', 'rejected', 'all'].includes(statusRaw)) {
+        console.error(`Invalid --status '${statusRaw}'. Expected pending|ratified|rejected|all.`);
+        process.exit(1);
+      }
+      const status = statusRaw as 'pending' | 'ratified' | 'rejected' | 'all';
       const proposals = listConflictProposals(db, { status, limit });
       console.log(JSON.stringify({ status, count: proposals.length, proposals }, null, 2));
       return;
@@ -152,17 +236,24 @@ async function main(): Promise<void> {
     }
 
     if (cmd === 'conflicts-ratify') {
-      const proposalId = Number(target);
-      const decision = (getArg(args, '--decision') as 'ratify' | 'reject' | undefined) ?? 'ratify';
+      const proposalId = parsePositiveInt(target, 0, 'proposalId');
+      const decisionRaw = getArg(args, '--decision') ?? 'ratify';
+      if (decisionRaw !== 'ratify' && decisionRaw !== 'reject') {
+        console.error(`Invalid --decision '${decisionRaw}'. Expected 'ratify' or 'reject'.`);
+        process.exit(1);
+      }
       const humanConfirmed = args.includes('--human-confirmed');
+      const forceStale = args.includes('--force-stale');
       const rationaleOverride = getArg(args, '--rationale');
       const reviewedBy = getArg(args, '--by') ?? 'owner';
       const res = ratifyConflictProposal(db, {
         proposalId,
-        decision,
+        decision: decisionRaw,
         humanConfirmed,
+        forceStale,
         rationaleOverride,
         reviewedBy,
+        spaceDir: spaceInfo.spaceDir,
       });
       console.log(JSON.stringify(res, null, 2));
       return;
@@ -202,23 +293,49 @@ async function main(): Promise<void> {
     }
 
     if (cmd === 'lineage') {
-      const dir = (getArg(args, '--direction') as 'outbound' | 'inbound' | 'both' | undefined) ?? 'both';
-      console.log(JSON.stringify(getLineage(db, target, { direction: dir, asOf }), null, 2));
+      if (!hasGraphNodesTable(db)) {
+        console.error('Compiled graph not built yet. Run compile first.');
+        process.exit(1);
+      }
+      const dirRaw = getArg(args, '--direction') ?? 'both';
+      if (!['outbound', 'inbound', 'both'].includes(dirRaw)) {
+        console.error(`Invalid --direction '${dirRaw}'. Expected outbound|inbound|both.`);
+        process.exit(1);
+      }
+      console.log(
+        JSON.stringify(
+          getLineage(db, target, { direction: dirRaw as 'outbound' | 'inbound' | 'both', asOf }),
+          null,
+          2,
+        ),
+      );
       return;
     }
 
     if (cmd === 'conflicts') {
+      if (!hasGraphNodesTable(db)) {
+        console.error('Compiled graph not built yet. Run compile first.');
+        process.exit(1);
+      }
       console.log(JSON.stringify(getConflicts(db, target, { asOf }), null, 2));
       return;
     }
 
     if (cmd === 'backlinks') {
+      if (!hasGraphNodesTable(db)) {
+        console.error('Compiled graph not built yet. Run compile first.');
+        process.exit(1);
+      }
       console.log(JSON.stringify(getBacklinks(db, target, { asOf }), null, 2));
       return;
     }
 
     if (cmd === 'search') {
-      const mode = (getArg(args, '--mode') as 'hybrid' | 'lex' | 'vector' | undefined) ?? 'hybrid';
+      const modeRaw = getArg(args, '--mode') ?? 'hybrid';
+      if (!['hybrid', 'lex', 'vector'].includes(modeRaw)) {
+        console.error(`Invalid --mode '${modeRaw}'. Expected hybrid|lex|vector.`);
+        process.exit(1);
+      }
       const rerank = !args.includes('--no-rerank');
       const res = await hybridSearch({
         query: target,
@@ -226,15 +343,12 @@ async function main(): Promise<void> {
         spaceDir: spaceInfo.spaceDir,
         limit,
         asOf,
-        mode,
+        mode: modeRaw as 'hybrid' | 'lex' | 'vector',
         rerank,
       });
       console.log(JSON.stringify(res, null, 2));
       return;
     }
-
-    console.error(`Unknown command '${cmd}'`);
-    process.exit(1);
   } finally {
     db.close();
   }

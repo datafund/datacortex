@@ -2,31 +2,17 @@
 // Uses the compiled TypeScript graph/edges engine (../dist/index.js) + @tobilu/qmd
 // directly in-process for sub-millisecond graph queries and hybrid retrieval.
 // Plain JS (ESM) for direct dynamic import by @datacore-one/mcp.
+//
+// Security boundary (H1): Conflict ratification is CLI-only (`datacortex-graph conflicts-ratify`)
+// and intentionally NOT exposed as an autonomous MCP mutation tool.
 
 import { z, findPython } from '@datacore-one/mcp/runtime'
 import { execFile } from 'child_process'
 import { promisify } from 'util'
 import * as path from 'path'
 import * as fs from 'fs'
-import { fileURLToPath } from 'url'
+import { fileURLToPath, pathToFileURL } from 'url'
 import Database from 'better-sqlite3'
-import {
-  discoverSpaces,
-  ensureGraphSchema,
-  compileSpace,
-  getBacklinks,
-  getConflicts,
-  getLineage,
-  getLinkHealth,
-  hybridSearch,
-  compileEdgeEmbeddings,
-  createLocalGgufEmbedder,
-  searchEdgesSemantic,
-  proposeConflicts,
-  listConflictProposals,
-  ratifyConflictProposal,
-  suggestLinks,
-} from '../dist/index.js'
 
 const MODULE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 // <root>/.datacore/modules/<name>/tools/index.js -> <root>
@@ -34,43 +20,59 @@ const DATA_ROOT = path.resolve(MODULE_ROOT, '../../..')
 const pythonBin = () => findPython(DATA_ROOT) ?? 'python3'
 const execFileAsync = promisify(execFile)
 
+// C4: Lazy/guarded loader so a clean checkout gives an actionable error if `dist/` is not built yet
+let _enginePromise = null
+async function getEngine() {
+  if (!_enginePromise) {
+    const distEntry = path.join(MODULE_ROOT, 'dist', 'index.js')
+    if (!fs.existsSync(distEntry)) {
+      throw new Error(
+        `Datacortex v2 dist bundle missing at ${distEntry}. Run 'npm ci && npm run build' in ${MODULE_ROOT}.`,
+      )
+    }
+    _enginePromise = import(pathToFileURL(distEntry).href)
+  }
+  return _enginePromise
+}
+
 // --- Helpers ---
 
-function resolveSpace(basePath, spaceName) {
+async function resolveSpace(basePath, spaceName) {
+  const engine = await getEngine()
   const root = basePath || DATA_ROOT
-  const spaces = discoverSpaces(root)
+  const spaces = engine.discoverSpaces(root)
   const key = spaceName || 'personal'
   const info = spaces[key]
   if (!info) {
     return { error: `Unknown space '${key}'. Available: ${Object.keys(spaces).join(', ')}` }
   }
-  return { root, key, info }
+  return { root, key, info, engine }
 }
 
-function openGraphDb(info, { readonly = true } = {}) {
+function openGraphDb(info, engine, { readonly = true } = {}) {
   if (!fs.existsSync(info.dbPath)) {
     return null
   }
   const db = new Database(info.dbPath, { readonly })
-  if (!readonly) ensureGraphSchema(db)
+  db.pragma('busy_timeout = 5000')
+  if (!readonly) {
+    db.pragma('foreign_keys = ON')
+    engine.ensureGraphSchema(db)
+  }
   return db
 }
 
-function hasCompiledGraph(db) {
+function hasCompiledGraph(db, engine) {
+  if (!engine.hasGraphNodesTable(db)) return false
   try {
-    const row = db
-      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='graph_nodes'")
-      .get()
-    if (!row) return false
     const cnt = db.prepare('SELECT COUNT(*) AS n FROM graph_nodes').get()
-    return cnt && cnt.n > 0
+    return Boolean(cnt && cnt.n > 0)
   } catch {
     return false
   }
 }
 
 function findQueryLibrary(basePath) {
-  // Check module's own lib/ first (canonical since v3), fall back to legacy core .datacore/lib/
   const candidates = [
     path.join(MODULE_ROOT, 'lib', 'query_library.py'),
     path.join(basePath, '.datacore', 'lib', 'query_library.py'),
@@ -82,7 +84,8 @@ function findQueryLibrary(basePath) {
 }
 
 async function runLegacyQuery(basePath, queryType, extraArgs = {}) {
-  const scriptPath = findQueryLibrary(basePath)
+  const root = basePath || DATA_ROOT
+  const scriptPath = findQueryLibrary(root)
   if (!scriptPath) {
     return { error: 'query_library.py not found' }
   }
@@ -94,11 +97,11 @@ async function runLegacyQuery(basePath, queryType, extraArgs = {}) {
 
   try {
     const { stdout } = await execFileAsync(pythonBin(), args, {
-      cwd: basePath,
+      cwd: root,
       timeout: 30000,
       env: {
         ...process.env,
-        PYTHONPATH: `${path.join(MODULE_ROOT, 'lib')}:${path.join(basePath, '.datacore', 'lib')}`,
+        PYTHONPATH: `${path.join(MODULE_ROOT, 'lib')}:${path.join(root, '.datacore', 'lib')}`,
       },
     })
     return JSON.parse(stdout)
@@ -107,7 +110,7 @@ async function runLegacyQuery(basePath, queryType, extraArgs = {}) {
   }
 }
 
-// --- Tools ---
+// --- Tools (15 tools; conflict ratification is CLI-only per H1) ---
 
 export const tools = [
   {
@@ -122,12 +125,12 @@ export const tools = [
       as_of: z.string().optional().describe('ISO date YYYY-MM-DD for temporal edge filtering'),
     }),
     handler: async (args, ctx) => {
-      const resolved = resolveSpace(ctx.storage?.basePath, args.space)
+      const resolved = await resolveSpace(ctx.storage?.basePath, args.space)
       if (resolved.error) return resolved
-      const db = openGraphDb(resolved.info, { readonly: true })
+      const db = openGraphDb(resolved.info, resolved.engine, { readonly: true })
       if (!db) return { error: `Knowledge DB not found at ${resolved.info.dbPath}` }
       try {
-        return await hybridSearch({
+        return await resolved.engine.hybridSearch({
           query: args.query,
           db,
           spaceDir: resolved.info.spaceDir,
@@ -148,9 +151,13 @@ export const tools = [
       space: z.string().optional().describe('Space key (default: personal)'),
     }),
     handler: async (args, ctx) => {
-      const resolved = resolveSpace(ctx.storage?.basePath, args.space)
+      const resolved = await resolveSpace(ctx.storage?.basePath, args.space)
       if (resolved.error) return resolved
-      return compileSpace({ dataRoot: resolved.root, space: resolved.key })
+      try {
+        return resolved.engine.compileSpace({ dataRoot: resolved.root, space: resolved.key })
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) }
+      }
     },
   },
 
@@ -161,13 +168,13 @@ export const tools = [
       space: z.string().optional().describe('Space key (default: personal)'),
     }),
     handler: async (args, ctx) => {
-      const resolved = resolveSpace(ctx.storage?.basePath, args.space)
+      const resolved = await resolveSpace(ctx.storage?.basePath, args.space)
       if (resolved.error) return resolved
-      const db = openGraphDb(resolved.info, { readonly: true })
+      const db = openGraphDb(resolved.info, resolved.engine, { readonly: true })
       if (!db) return { error: `Knowledge DB not found at ${resolved.info.dbPath}` }
       try {
-        if (hasCompiledGraph(db)) {
-          const health = getLinkHealth(db, { topOrphans: 0, topUnresolved: 10 })
+        if (hasCompiledGraph(db, resolved.engine)) {
+          const health = resolved.engine.getLinkHealth(db, { topOrphans: 0, topUnresolved: 10 })
           return {
             space: resolved.key,
             total_nodes: health.totalNodes,
@@ -181,7 +188,7 @@ export const tools = [
             top_unresolved: health.unresolved,
           }
         }
-        return runLegacyQuery(resolved.root, 'db-stats', { space: resolved.key })
+        return await runLegacyQuery(resolved.root, 'db-stats', { space: resolved.key })
       } finally {
         db.close()
       }
@@ -197,15 +204,15 @@ export const tools = [
       as_of: z.string().optional().describe('ISO date YYYY-MM-DD for temporal edge filtering'),
     }),
     handler: async (args, ctx) => {
-      const resolved = resolveSpace(ctx.storage?.basePath, args.space)
+      const resolved = await resolveSpace(ctx.storage?.basePath, args.space)
       if (resolved.error) return resolved
-      const db = openGraphDb(resolved.info, { readonly: true })
+      const db = openGraphDb(resolved.info, resolved.engine, { readonly: true })
       if (!db) return { error: `Knowledge DB not found at ${resolved.info.dbPath}` }
       try {
-        if (!hasCompiledGraph(db)) {
+        if (!hasCompiledGraph(db, resolved.engine)) {
           return { error: 'Compiled graph not built yet. Run datacortex compile first.' }
         }
-        const backlinks = getBacklinks(db, args.target, { asOf: args.as_of })
+        const backlinks = resolved.engine.getBacklinks(db, args.target, { asOf: args.as_of })
         return { target: args.target, count: backlinks.length, backlinks }
       } finally {
         db.close()
@@ -224,15 +231,15 @@ export const tools = [
       as_of: z.string().optional().describe('ISO date YYYY-MM-DD for temporal edge filtering'),
     }),
     handler: async (args, ctx) => {
-      const resolved = resolveSpace(ctx.storage?.basePath, args.space)
+      const resolved = await resolveSpace(ctx.storage?.basePath, args.space)
       if (resolved.error) return resolved
-      const db = openGraphDb(resolved.info, { readonly: true })
+      const db = openGraphDb(resolved.info, resolved.engine, { readonly: true })
       if (!db) return { error: `Knowledge DB not found at ${resolved.info.dbPath}` }
       try {
-        if (!hasCompiledGraph(db)) {
+        if (!hasCompiledGraph(db, resolved.engine)) {
           return { error: 'Compiled graph not built yet. Run datacortex compile first.' }
         }
-        const hops = getLineage(db, args.target, {
+        const hops = resolved.engine.getLineage(db, args.target, {
           direction: args.direction ?? 'both',
           maxDepth: args.max_depth ?? 4,
           asOf: args.as_of,
@@ -253,15 +260,15 @@ export const tools = [
       as_of: z.string().optional().describe('ISO date YYYY-MM-DD for temporal filtering'),
     }),
     handler: async (args, ctx) => {
-      const resolved = resolveSpace(ctx.storage?.basePath, args.space)
+      const resolved = await resolveSpace(ctx.storage?.basePath, args.space)
       if (resolved.error) return resolved
-      const db = openGraphDb(resolved.info, { readonly: true })
+      const db = openGraphDb(resolved.info, resolved.engine, { readonly: true })
       if (!db) return { error: `Knowledge DB not found at ${resolved.info.dbPath}` }
       try {
-        if (!hasCompiledGraph(db)) {
+        if (!hasCompiledGraph(db, resolved.engine)) {
           return { error: 'Compiled graph not built yet. Run datacortex compile first.' }
         }
-        const conflicts = getConflicts(db, args.target, { asOf: args.as_of })
+        const conflicts = resolved.engine.getConflicts(db, args.target, { asOf: args.as_of })
         return { target: args.target, count: conflicts.length, conflicts }
       } finally {
         db.close()
@@ -277,15 +284,15 @@ export const tools = [
       limit: z.number().int().min(1).max(200).optional().describe('Max orphans/unresolved items to list (default: 30)'),
     }),
     handler: async (args, ctx) => {
-      const resolved = resolveSpace(ctx.storage?.basePath, args.space)
+      const resolved = await resolveSpace(ctx.storage?.basePath, args.space)
       if (resolved.error) return resolved
-      const db = openGraphDb(resolved.info, { readonly: true })
+      const db = openGraphDb(resolved.info, resolved.engine, { readonly: true })
       if (!db) return { error: `Knowledge DB not found at ${resolved.info.dbPath}` }
       try {
-        if (!hasCompiledGraph(db)) {
+        if (!hasCompiledGraph(db, resolved.engine)) {
           return { error: 'Compiled graph not built yet. Run datacortex compile first.' }
         }
-        return getLinkHealth(db, {
+        return resolved.engine.getLinkHealth(db, {
           topOrphans: args.limit ?? 30,
           topUnresolved: args.limit ?? 30,
         })
@@ -303,15 +310,15 @@ export const tools = [
       limit: z.number().int().min(1).max(200).optional().describe('Max orphans to return (default: 50)'),
     }),
     handler: async (args, ctx) => {
-      const resolved = resolveSpace(ctx.storage?.basePath, args.space)
+      const resolved = await resolveSpace(ctx.storage?.basePath, args.space)
       if (resolved.error) return resolved
-      const db = openGraphDb(resolved.info, { readonly: true })
+      const db = openGraphDb(resolved.info, resolved.engine, { readonly: true })
       if (!db) return { error: `Knowledge DB not found at ${resolved.info.dbPath}` }
       try {
-        if (!hasCompiledGraph(db)) {
+        if (!hasCompiledGraph(db, resolved.engine)) {
           return { error: 'Compiled graph not built yet. Run datacortex compile first.' }
         }
-        const report = getLinkHealth(db, { topOrphans: args.limit ?? 50, topUnresolved: 0 })
+        const report = resolved.engine.getLinkHealth(db, { topOrphans: args.limit ?? 50, topUnresolved: 0 })
         return { count: report.orphanCount, orphans: report.orphans }
       } finally {
         db.close()
@@ -334,22 +341,27 @@ export const tools = [
       limit: z.number().int().min(1).max(50).optional().describe('Max results (default: 10)'),
     }),
     handler: async (args, ctx) => {
-      const resolved = resolveSpace(ctx.storage?.basePath, args.space)
+      const resolved = await resolveSpace(ctx.storage?.basePath, args.space)
       if (resolved.error) return resolved
-      const db = openGraphDb(resolved.info, { readonly: false })
+      const db = openGraphDb(resolved.info, resolved.engine, { readonly: true })
       if (!db) return { error: `Knowledge DB not found at ${resolved.info.dbPath}` }
       let embedder
       try {
-        embedder = await createLocalGgufEmbedder()
-        const hits = await searchEdgesSemantic(db, embedder, args.query, {
+        embedder = await resolved.engine.createLocalGgufEmbedder()
+        const hits = await resolved.engine.searchEdgesSemantic(db, embedder, args.query, {
           edgeTypes: args.edge_types,
           asOf: args.as_of,
           limit: args.limit ?? 10,
         })
         return { query: args.query, count: hits.length, hits }
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) }
       } finally {
-        await embedder?.dispose?.()
-        db.close()
+        try {
+          await embedder?.dispose?.()
+        } finally {
+          db.close()
+        }
       }
     },
   },
@@ -357,7 +369,7 @@ export const tools = [
   {
     name: 'propose_conflicts',
     description:
-      'P3 candidate-conflict discovery: stages pending proposals ONLY in conflict_proposals. Never auto-asserts edges or mutates markdown files.',
+      'P3 candidate-conflict discovery: stages pending proposals ONLY in conflict_proposals. Never auto-asserts edges or mutates markdown files. Ratification is CLI-only.',
     inputSchema: z.object({
       space: z.string().optional().describe('Space key (default: personal)'),
       min_similarity: z.number().min(0).max(1).optional().describe('Minimum vector similarity (default: 0.72)'),
@@ -365,12 +377,12 @@ export const tools = [
       limit: z.number().int().min(1).max(50).optional().describe('Max proposals to stage (default: 10)'),
     }),
     handler: async (args, ctx) => {
-      const resolved = resolveSpace(ctx.storage?.basePath, args.space)
+      const resolved = await resolveSpace(ctx.storage?.basePath, args.space)
       if (resolved.error) return resolved
-      const db = openGraphDb(resolved.info, { readonly: false })
+      const db = openGraphDb(resolved.info, resolved.engine, { readonly: false })
       if (!db) return { error: `Knowledge DB not found at ${resolved.info.dbPath}` }
       try {
-        const proposals = await proposeConflicts(db, {
+        const proposals = await resolved.engine.proposeConflicts(db, {
           spaceDir: resolved.info.spaceDir,
           minSimilarity: args.min_similarity ?? 0.72,
           minConfidence: args.min_confidence ?? 0.5,
@@ -385,19 +397,19 @@ export const tools = [
 
   {
     name: 'list_conflict_proposals',
-    description: 'List P3 candidate conflict proposals awaiting or after human review',
+    description: 'List P3 candidate conflict proposals awaiting or after human review (read-only; ratify via CLI)',
     inputSchema: z.object({
       space: z.string().optional().describe('Space key (default: personal)'),
       status: z.enum(['pending', 'ratified', 'rejected', 'all']).optional().describe('Filter by status (default: pending)'),
       limit: z.number().int().min(1).max(100).optional().describe('Max proposals to return (default: 50)'),
     }),
     handler: async (args, ctx) => {
-      const resolved = resolveSpace(ctx.storage?.basePath, args.space)
+      const resolved = await resolveSpace(ctx.storage?.basePath, args.space)
       if (resolved.error) return resolved
-      const db = openGraphDb(resolved.info, { readonly: false })
+      const db = openGraphDb(resolved.info, resolved.engine, { readonly: true })
       if (!db) return { error: `Knowledge DB not found at ${resolved.info.dbPath}` }
       try {
-        const proposals = listConflictProposals(db, {
+        const proposals = resolved.engine.listConflictProposals(db, {
           status: args.status ?? 'pending',
           limit: args.limit ?? 50,
         })
@@ -409,54 +421,26 @@ export const tools = [
   },
 
   {
-    name: 'ratify_conflict',
-    description:
-      'Human ratification gate for P3 conflict proposals. Structurally requires human_confirmed=true; writes conflicts_with to source markdown (DIP-0004) only on ratify.',
-    inputSchema: z.object({
-      proposal_id: z.number().int().describe('ID from list_conflict_proposals'),
-      decision: z.enum(['ratify', 'reject']).describe('Human decision'),
-      human_confirmed: z.boolean().describe('MUST be true after explicit human ratification'),
-      rationale_override: z.string().optional().describe('Optional human-edited rationale'),
-      reviewed_by: z.string().optional().describe('Reviewer name (default: owner)'),
-      space: z.string().optional().describe('Space key (default: personal)'),
-    }),
-    handler: async (args, ctx) => {
-      const resolved = resolveSpace(ctx.storage?.basePath, args.space)
-      if (resolved.error) return resolved
-      const db = openGraphDb(resolved.info, { readonly: false })
-      if (!db) return { error: `Knowledge DB not found at ${resolved.info.dbPath}` }
-      try {
-        return ratifyConflictProposal(db, {
-          proposalId: args.proposal_id,
-          decision: args.decision,
-          humanConfirmed: args.human_confirmed,
-          rationaleOverride: args.rationale_override,
-          reviewedBy: args.reviewed_by,
-        })
-      } finally {
-        db.close()
-      }
-    },
-  },
-
-  {
     name: 'suggest_links',
     description:
       'Link-on-capture helper (#625): read-only suggestions for >=1 outbound related note (with draft type/rationale) and >=1 inbound MOC/hub note.',
     inputSchema: z.object({
-      note_path: z.string().optional().describe('Absolute path to the note'),
+      note_path: z.string().optional().describe('Path to the note (must reside within the requested space directory)'),
       title: z.string().optional().describe('Note title (if passing content directly)'),
       content: z.string().optional().describe('Note markdown content'),
       space: z.string().optional().describe('Space key (default: personal)'),
       limit: z.number().int().min(1).max(20).optional().describe('Max suggestions per direction (default: 5)'),
     }),
     handler: async (args, ctx) => {
-      const resolved = resolveSpace(ctx.storage?.basePath, args.space)
+      const resolved = await resolveSpace(ctx.storage?.basePath, args.space)
       if (resolved.error) return resolved
-      const db = openGraphDb(resolved.info, { readonly: true })
+      const db = openGraphDb(resolved.info, resolved.engine, { readonly: true })
       if (!db) return { error: `Knowledge DB not found at ${resolved.info.dbPath}` }
       try {
-        return await suggestLinks({
+        if (!hasCompiledGraph(db, resolved.engine)) {
+          return { error: 'Compiled graph not built yet. Run datacortex compile first.' }
+        }
+        return await resolved.engine.suggestLinks({
           db,
           spaceDir: resolved.info.spaceDir,
           notePath: args.note_path,
@@ -464,6 +448,8 @@ export const tools = [
           content: args.content,
           limit: args.limit ?? 5,
         })
+      } catch (err) {
+        return { error: err instanceof Error ? err.message : String(err) }
       } finally {
         db.close()
       }
@@ -480,7 +466,7 @@ export const tools = [
       space: z.string().optional().describe('Space name'),
     }),
     handler: async (args, ctx) => {
-      return runLegacyQuery(ctx.storage.basePath, args.type || 'actionable', {
+      return runLegacyQuery(ctx.storage?.basePath || DATA_ROOT, args.type || 'actionable', {
         space: args.space,
       })
     },
@@ -494,7 +480,7 @@ export const tools = [
       space: z.string().optional().describe('Space name'),
     }),
     handler: async (args, ctx) => {
-      return runLegacyQuery(ctx.storage.basePath, args.type || 'patterns', {
+      return runLegacyQuery(ctx.storage?.basePath || DATA_ROOT, args.type || 'patterns', {
         space: args.space,
       })
     },
@@ -507,7 +493,8 @@ export const tools = [
       query: z.string().describe('Skill keyword to search for (e.g., "content", "research", "gtd")'),
     }),
     handler: async (args, ctx) => {
-      const indexerScript = path.join(ctx.storage.basePath, '.datacore', 'lib', 'agent_skill_indexer.py')
+      const root = ctx.storage?.basePath || DATA_ROOT
+      const indexerScript = path.join(root, '.datacore', 'lib', 'agent_skill_indexer.py')
       if (!fs.existsSync(indexerScript)) {
         return { error: 'agent_skill_indexer.py not found in .datacore/lib/' }
       }
@@ -516,9 +503,9 @@ export const tools = [
         const { stdout } = await execFileAsync(pythonBin(), [
           indexerScript, '--query', args.query, '--verbose', '--json',
         ], {
-          cwd: path.join(ctx.storage.basePath, '.datacore', 'lib'),
+          cwd: path.join(root, '.datacore', 'lib'),
           timeout: 15000,
-          env: { ...process.env, DATACORE_ROOT: ctx.storage.basePath },
+          env: { ...process.env, DATACORE_ROOT: root },
         })
         return JSON.parse(stdout)
       } catch (err) {

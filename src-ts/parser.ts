@@ -4,6 +4,7 @@ import yaml from 'js-yaml';
 import {
   VALID_EDGE_TYPE_SET,
   normalizeEpistemicTier,
+  normalizeIsoDate,
   type EdgeType,
   type EpistemicTierCode,
 } from './schema.js';
@@ -38,12 +39,16 @@ export interface ParsedNote {
   updatedAt: string | null;
 }
 
+// Match only the leading wikilink target(s) before rationale separator (`—`, `--`, `-`, etc.)
+// so wikilinks mentioned inside the rationale never become extra typed targets.
 const TYPED_LINE_RE =
-  /^\s*(?:[-*>]\s+)?(related|extends|implements|supersedes|requires|conflicts_with):{1,2}\s+(\[\[.+)$/i;
-const WIKI_LINK_RE = /(?<!#)\[\[([^\]]+)\]\]/g;
+  /^\s*(?:[-*>]\s+)?(related|extends|implements|supersedes|requires|conflicts_with):{1,2}\s+(\[\[[^\]]+\]\](?:\s*,\s*\[\[[^\]]+\]\])*)(.*)$/i;
+const WIKI_LINK_RE = /(?<![!#])\[\[([^\]]+)\]\]/g;
 const MARKDOWN_LINK_RE = /(?<!!)\[[^\]]+\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
-const HASHTAG_RE = /(?<!\[)#([a-zA-Z][a-zA-Z0-9_-]*)/g;
+const HASHTAG_RE = /(?:^|\s)#([a-zA-Z][a-zA-Z0-9_-]*)/g;
 const CROSS_SPACE_RE = /(?:^|\/)\d+-[a-zA-Z0-9_-]+\//;
+const INLINE_CODE_RE = /`+[^`]*`+/g;
+const FENCE_OPEN_RE = /^(`{3,}|~{3,})/;
 
 export function cleanWikiTarget(raw: string): string {
   const withoutAlias = raw.includes('|') ? raw.split('|', 1)[0] : raw;
@@ -55,6 +60,10 @@ function asStringOrNull(val: unknown): string | null {
   if (val instanceof Date) return val.toISOString().slice(0, 10);
   const s = String(val).trim();
   return s.length > 0 ? s : null;
+}
+
+function asIsoDateOrNull(val: unknown): string | null {
+  return normalizeIsoDate(asStringOrNull(val));
 }
 
 function asStringList(val: unknown): string[] {
@@ -72,6 +81,12 @@ function asStringList(val: unknown): string[] {
 function parseFrontmatter(content: string): { fm: Record<string, unknown>; body: string; bodyStartLine: number } {
   if (!content.startsWith('---')) {
     return { fm: {}, body: content, bodyStartLine: 1 };
+  }
+  // Handle empty frontmatter `---\n---\n` explicitly so it never swallows body up to a horizontal rule
+  const emptyMatch = content.match(/^---\r?\n---(?:\r?\n|$)/);
+  if (emptyMatch) {
+    const headerLines = emptyMatch[0].split(/\r?\n/).length - 1;
+    return { fm: {}, body: content.slice(emptyMatch[0].length), bodyStartLine: headerLines + 1 };
   }
   const match = content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
   if (!match) {
@@ -117,12 +132,32 @@ function parseEdgeTargetWrapper(raw: string): { target: string; syntax: 'wiki-li
   return { target, syntax: m ? 'wiki-link' : 'frontmatter' };
 }
 
-function extractInlineRationale(afterLastLink: string): string | null {
-  const cleaned = afterLastLink
+function extractInlineRationale(afterTarget: string): string | null {
+  const cleaned = afterTarget
     .trim()
     .replace(/^(?:—|--|–|-|:)\s*/, '')
     .trim();
   return cleaned.length > 0 ? cleaned : null;
+}
+
+function edgeRichnessScore(edge: ParsedEdge): number {
+  return (
+    (edge.type !== 'related' ? 4 : 0) +
+    (edge.rationale ? 2 : 0) +
+    (edge.validFrom || edge.validUntil ? 2 : 0) +
+    (edge.sourceUrl || edge.locator ? 1 : 0)
+  );
+}
+
+function isBareRelated(edge: ParsedEdge): boolean {
+  return (
+    edge.type === 'related' &&
+    !edge.rationale &&
+    !edge.validFrom &&
+    !edge.validUntil &&
+    !edge.sourceUrl &&
+    !edge.locator
+  );
 }
 
 export function parseNote(filePath: string, content: string): ParsedNote {
@@ -147,26 +182,38 @@ export function parseNote(filePath: string, content: string): ParsedNote {
   const aliases = asStringList(fm.aliases ?? fm.alias);
   const tagSet = new Set<string>(asStringList(fm.tags).map((t) => t.toLowerCase()));
 
-  // Edge deduplication map: key -> ParsedEdge (explicit typed/rationale wins over default)
+  // Deduplicate equivalent assertions while preserving distinct relation types and disjoint temporal intervals
   const edgeMap = new Map<string, ParsedEdge>();
+  const typedTargets = new Set<string>();
 
   const recordEdge = (edge: ParsedEdge): void => {
     if (!edge.target) return;
-    const key = `${edge.syntax === 'markdown-link' ? 'md' : 'wl'}:${edge.target.toLowerCase()}`;
+    const family = edge.syntax === 'markdown-link' ? 'md' : 'wl';
+    const targetLower = edge.target.toLowerCase();
+    const targetFamilyKey = `${family}:${targetLower}`;
+
+    // Do not let a bare body [[mention]] add a redundant `related` row when a typed relation exists
+    if (isBareRelated(edge) && typedTargets.has(targetFamilyKey)) {
+      return;
+    }
+
+    // Conversely, when an explicit typed edge arrives, drop any prior bare `related` placeholder
+    if (edge.type !== 'related') {
+      typedTargets.add(targetFamilyKey);
+      const bareKey = `${family}:related:${targetLower}::`;
+      const maybeBare = edgeMap.get(bareKey);
+      if (maybeBare && isBareRelated(maybeBare)) {
+        edgeMap.delete(bareKey);
+      }
+    }
+
+    const key = `${family}:${edge.type}:${targetLower}:${edge.validFrom ?? ''}:${edge.validUntil ?? ''}`;
     const existing = edgeMap.get(key);
     if (!existing) {
       edgeMap.set(key, edge);
       return;
     }
-    const existingScore =
-      (existing.type !== 'related' ? 2 : 0) +
-      (existing.rationale ? 1 : 0) +
-      (existing.validFrom || existing.validUntil ? 1 : 0);
-    const incomingScore =
-      (edge.type !== 'related' ? 2 : 0) +
-      (edge.rationale ? 1 : 0) +
-      (edge.validFrom || edge.validUntil ? 1 : 0);
-    if (incomingScore > existingScore) {
+    if (edgeRichnessScore(edge) > edgeRichnessScore(existing)) {
       edgeMap.set(key, edge);
     }
   };
@@ -186,8 +233,8 @@ export function parseNote(filePath: string, content: string): ParsedNote {
         type: edgeType,
         syntax,
         rationale: asStringOrNull(rec.rationale ?? rec.why),
-        validFrom: asStringOrNull(rec.valid_from ?? rec.validFrom),
-        validUntil: asStringOrNull(rec.valid_until ?? rec.validUntil),
+        validFrom: asIsoDateOrNull(rec.valid_from ?? rec.validFrom),
+        validUntil: asIsoDateOrNull(rec.valid_until ?? rec.validUntil),
         sourceUrl: asStringOrNull(rec.source_url ?? rec.sourceUrl),
         locator: asStringOrNull(rec.locator),
         lineNumber: null,
@@ -227,8 +274,8 @@ export function parseNote(filePath: string, content: string): ParsedNote {
           type: edgeType,
           syntax,
           rationale: asStringOrNull(rec.rationale ?? rec.why),
-          validFrom: asStringOrNull(rec.valid_from ?? rec.validFrom),
-          validUntil: asStringOrNull(rec.valid_until ?? rec.validUntil),
+          validFrom: asIsoDateOrNull(rec.valid_from ?? rec.validFrom),
+          validUntil: asIsoDateOrNull(rec.valid_until ?? rec.validUntil),
           sourceUrl: asStringOrNull(rec.source_url ?? rec.sourceUrl),
           locator: asStringOrNull(rec.locator),
           lineNumber: null,
@@ -238,51 +285,66 @@ export function parseNote(filePath: string, content: string): ParsedNote {
     }
   }
 
-  // 3. Body scan (line-by-line, skipping fenced code blocks)
+  // 3. Body scan (line-by-line, tracking fenced code block delimiter char and length)
   const lines = body.split(/\r?\n/);
-  let inFence = false;
+  let activeFence: { char: string; len: number } | null = null;
+
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
     const trimmed = line.trimStart();
-    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
-      inFence = !inFence;
+    const fenceMatch = trimmed.match(FENCE_OPEN_RE);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      const fChar = marker[0];
+      const fLen = marker.length;
+      if (!activeFence) {
+        activeFence = { char: fChar, len: fLen };
+        continue;
+      }
+      // Closing fence must use the same character, at least the opening length, and no info string
+      const restOfLine = trimmed.slice(fLen).trim();
+      if (fChar === activeFence.char && fLen >= activeFence.len && restOfLine.length === 0) {
+        activeFence = null;
+      }
       continue;
     }
-    if (inFence) continue;
+    if (activeFence) continue;
     const lineNumber = bodyStartLine + i;
 
+    // Strip inline code spans so `` `[[NotALink]]` `` and `` `#not-a-tag` `` are ignored
+    const cleanLine = line.replace(INLINE_CODE_RE, ' ');
+
     // 3a. Inline typed wikilink line: `extends: [[Target]] — rationale`
-    const typedMatch = line.match(TYPED_LINE_RE);
+    const typedMatch = cleanLine.match(TYPED_LINE_RE);
+    let scanForPlainLinks = cleanLine;
     if (typedMatch) {
       const edgeType = typedMatch[1].toLowerCase() as EdgeType;
-      const rest = typedMatch[2];
-      const matches = [...rest.matchAll(WIKI_LINK_RE)];
-      if (matches.length > 0) {
-        const last = matches[matches.length - 1];
-        const afterLast = rest.slice((last.index ?? 0) + last[0].length);
-        const rationale = extractInlineRationale(afterLast);
-        for (const m of matches) {
-          const target = cleanWikiTarget(m[1]);
-          if (target) {
-            recordEdge({
-              target,
-              type: edgeType,
-              syntax: 'wiki-link',
-              rationale,
-              validFrom: null,
-              validUntil: null,
-              sourceUrl: null,
-              locator: null,
-              lineNumber,
-              isCrossSpace: false,
-            });
-          }
+      const targetSegment = typedMatch[2];
+      const trailingSegment = typedMatch[3] ?? '';
+      const rationale = extractInlineRationale(trailingSegment);
+      for (const m of targetSegment.matchAll(WIKI_LINK_RE)) {
+        const target = cleanWikiTarget(m[1]);
+        if (target) {
+          recordEdge({
+            target,
+            type: edgeType,
+            syntax: 'wiki-link',
+            rationale,
+            validFrom: null,
+            validUntil: null,
+            sourceUrl: null,
+            locator: null,
+            lineNumber,
+            isCrossSpace: false,
+          });
         }
       }
+      // Only scan the trailing rationale segment for any additional plain `related` references
+      scanForPlainLinks = trailingSegment;
     }
 
-    // 3b. Standard [[wikilinks]] on line
-    for (const m of line.matchAll(WIKI_LINK_RE)) {
+    // 3b. Standard [[wikilinks]] on line (skipping Obsidian embeds `![[...]]`)
+    for (const m of scanForPlainLinks.matchAll(WIKI_LINK_RE)) {
       const target = cleanWikiTarget(m[1]);
       if (target) {
         recordEdge({
@@ -300,8 +362,8 @@ export function parseNote(filePath: string, content: string): ParsedNote {
       }
     }
 
-    // 3c. Relative markdown links (especially cross-space per ENG-2026-12-19-004)
-    for (const m of line.matchAll(MARKDOWN_LINK_RE)) {
+    // 3c. Relative markdown links (including cross-space relative links)
+    for (const m of cleanLine.matchAll(MARKDOWN_LINK_RE)) {
       const href = m[1].trim();
       if (!href || /^(?:https?:|mailto:|file:|#)/i.test(href)) continue;
       if (!href.toLowerCase().includes('.md')) continue;
@@ -319,8 +381,8 @@ export function parseNote(filePath: string, content: string): ParsedNote {
       });
     }
 
-    // 3d. Hashtags go into tags ONLY (never into edges)
-    for (const m of line.matchAll(HASHTAG_RE)) {
+    // 3d. Hashtags go into tags ONLY (never into edges; require whitespace/start so URL #fragments are skipped)
+    for (const m of cleanLine.matchAll(HASHTAG_RE)) {
       tagSet.add(m[1].toLowerCase());
     }
   }

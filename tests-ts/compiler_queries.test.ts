@@ -10,6 +10,7 @@ import {
   getBacklinks,
   getLinkHealth,
   getNeighbors,
+  isTemporallyActive,
 } from '../src-ts/queries.js';
 
 function makeTempVault(): { root: string; spaceDir: string; dbPath: string; graphJsonPath: string } {
@@ -185,5 +186,119 @@ describe('Datacortex v2 compiler & deterministic queries (P1)', () => {
 
     db.close();
     fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('handles malformed % markdown links without crashing and never resolves missing cross-space links to local notes (M1)', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'datacortex-m1-'));
+    const spaceDir = path.join(root, '0-personal');
+    const zettelDir = path.join(spaceDir, '3-knowledge', 'zettel');
+    fs.mkdirSync(zettelDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(zettelDir, 'target.md'),
+      `---\ntitle: Local Target\n---\nLocal note with same filename.\n`,
+    );
+    fs.writeFileSync(
+      path.join(zettelDir, 'source.md'),
+      `---\ntitle: Source\n---\nBroken escape [Bad](bad%file.md) and cross-space [Other](../../../1-team/3-knowledge/zettel/target.md).\n`,
+    );
+
+    const summary = compileSpace({ dataRoot: root, space: 'personal', spaceDir });
+    expect(summary.filesIndexed).toBe(2);
+    expect(summary.resolvedEdges).toBe(0);
+    expect(summary.unresolvedEdges).toBe(2);
+
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('does not zig-zag across unrelated siblings in getLineage(direction: both) and normalizes ISO timestamps (M4, M7)', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'datacortex-m4-'));
+    const spaceDir = path.join(root, '0-personal');
+    const zettelDir = path.join(spaceDir, '3-knowledge', 'zettel');
+    fs.mkdirSync(zettelDir, { recursive: true });
+
+    fs.writeFileSync(path.join(zettelDir, 'parent.md'), `---\ntitle: Parent\n---\nCore.\n`);
+    fs.writeFileSync(
+      path.join(zettelDir, 'child-1.md'),
+      `---\ntitle: Child One\n---\nextends: [[Parent]] — first branch\n`,
+    );
+    fs.writeFileSync(
+      path.join(zettelDir, 'child-2.md'),
+      `---\ntitle: Child Two\n---\nextends: [[Parent]] — unrelated sibling branch\n`,
+    );
+    fs.writeFileSync(
+      path.join(zettelDir, 'grandchild.md'),
+      `---\ntitle: Grandchild\n---\nextends: [[Child One]] — descendant\n`,
+    );
+
+    compileSpace({ dataRoot: root, space: 'personal', spaceDir });
+    const db = new Database(path.join(spaceDir, '.datacore', 'knowledge.db'), { readonly: true });
+
+    const hops = getLineage(db, 'Child One', { direction: 'both', maxDepth: 4 });
+    const involved = new Set(hops.flatMap((h) => [h.sourceTitle, h.targetTitle]));
+    expect(involved.has('Parent')).toBe(true);
+    expect(involved.has('Grandchild')).toBe(true);
+    expect(involved.has('Child Two')).toBe(false);
+
+    // M7: ISO timestamp valid_from on same calendar day is active
+    expect(isTemporallyActive('2027-01-01T00:00:00Z', null, '2027-01-01')).toBe(true);
+    expect(isTemporallyActive(null, '2027-01-01T23:59:59Z', '2027-01-01')).toBe(true);
+
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('ignores self-loops in orphan counts and groups unresolved targets case-insensitively (Low)', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'datacortex-health-'));
+    const spaceDir = path.join(root, '0-personal');
+    const zettelDir = path.join(spaceDir, '3-knowledge', 'zettel');
+    fs.mkdirSync(zettelDir, { recursive: true });
+
+    fs.writeFileSync(
+      path.join(zettelDir, 'self.md'),
+      `---\ntitle: Self Note\n---\nLinks only to [[Self Note]] and [[Missing Idea]].\n`,
+    );
+    fs.writeFileSync(
+      path.join(zettelDir, 'other.md'),
+      `---\ntitle: Other Note\n---\nMentions [[missing idea]] with different casing.\n`,
+    );
+
+    compileSpace({ dataRoot: root, space: 'personal', spaceDir });
+    const db = new Database(path.join(spaceDir, '.datacore', 'knowledge.db'), { readonly: true });
+    const health = getLinkHealth(db);
+
+    expect(health.orphans.map((o) => o.title)).toContain('Self Note');
+    const missing = health.unresolved.filter((u) => u.targetTitle.toLowerCase() === 'missing idea');
+    expect(missing).toHaveLength(1);
+    expect(missing[0].count).toBe(2);
+
+    db.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it('aborts compilation instead of committing deletions when a scanned file is unreadable (M3)', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'datacortex-m3-'));
+    const spaceDir = path.join(root, '0-personal');
+    const zettelDir = path.join(spaceDir, '3-knowledge', 'zettel');
+    fs.mkdirSync(zettelDir, { recursive: true });
+
+    const okFile = path.join(zettelDir, 'ok.md');
+    const badFile = path.join(zettelDir, 'unreadable.md');
+    fs.writeFileSync(okFile, `---\ntitle: OK\n---\nGood note.\n`);
+    fs.writeFileSync(badFile, `---\ntitle: Bad\n---\nSecret.\n`);
+    compileSpace({ dataRoot: root, space: 'personal', spaceDir });
+
+    fs.chmodSync(badFile, 0o000);
+    try {
+      expect(() => compileSpace({ dataRoot: root, space: 'personal', spaceDir })).toThrow(/unreadable|scan/i);
+      // Prior compiled graph remains intact
+      const db = new Database(path.join(spaceDir, '.datacore', 'knowledge.db'), { readonly: true });
+      const count = (db.prepare('SELECT COUNT(*) AS n FROM graph_nodes').get() as { n: number }).n;
+      db.close();
+      expect(count).toBe(2);
+    } finally {
+      fs.chmodSync(badFile, 0o644);
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

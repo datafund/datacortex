@@ -2,7 +2,13 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import Database from 'better-sqlite3';
-import { discoverSpaces, ensureGraphSchema } from './schema.js';
+import {
+  computeEdgeKey,
+  discoverSpaces,
+  ensureGraphSchema,
+  loadConflictReviews,
+  writeFileAtomic,
+} from './schema.js';
 import { parseNote, type ParsedNote } from './parser.js';
 import { buildNodeLookupIndex, resolveTarget, type ResolvableNode } from './resolver.js';
 
@@ -31,19 +37,20 @@ export interface CompileSummary {
   elapsedMs: number;
 }
 
-function walkMarkdown(dir: string, out: string[]): void {
+function walkMarkdown(dir: string, out: string[], errors: string[]): void {
   if (!fs.existsSync(dir)) return;
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch {
+  } catch (err) {
+    errors.push(`Unreadable directory ${dir}: ${err instanceof Error ? err.message : String(err)}`);
     return;
   }
   for (const entry of entries) {
     if (entry.name.startsWith('.') || SKIP_DIRS.has(entry.name)) continue;
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      walkMarkdown(full, out);
+      walkMarkdown(full, out, errors);
     } else if (
       entry.isFile() &&
       entry.name.endsWith('.md') &&
@@ -85,8 +92,9 @@ export function compileSpace(opts: CompileOptions): CompileSummary {
     [path.join(spaceDir, '3-knowledge')].filter((p) => fs.existsSync(p));
 
   const mdFiles: string[] = [];
+  const scanErrors: string[] = [];
   for (const sp of scanPaths) {
-    walkMarkdown(sp, mdFiles);
+    walkMarkdown(sp, mdFiles, scanErrors);
   }
   mdFiles.sort();
 
@@ -97,7 +105,8 @@ export function compileSpace(opts: CompileOptions): CompileSummary {
     let content: string;
     try {
       content = fs.readFileSync(filePath, 'utf8');
-    } catch {
+    } catch (err) {
+      scanErrors.push(`Unreadable file ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
       continue;
     }
     const note = parseNote(filePath, content);
@@ -115,176 +124,271 @@ export function compileSpace(opts: CompileOptions): CompileSummary {
     });
   }
 
+  // M3: Never commit partial scan as deletions when directories or files could not be read
+  if (scanErrors.length > 0) {
+    const preview = scanErrors.slice(0, 5).join('; ');
+    throw new Error(
+      `Incomplete scan (${scanErrors.length} unreadable path(s)) — aborting compilation to preserve existing graph: ${preview}`,
+    );
+  }
+
   const lookup = buildNodeLookupIndex(resolvableNodes);
   const compiledAt = new Date().toISOString();
 
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new Database(dbPath);
-  db.pragma('foreign_keys = ON');
-  ensureGraphSchema(db);
+  try {
+    db.pragma('busy_timeout = 5000');
+    db.pragma('foreign_keys = ON');
+    ensureGraphSchema(db);
 
-  let edgesCompiled = 0;
-  let resolvedEdges = 0;
-  let typedEdges = 0;
-  const byEdgeType: Record<string, number> = {};
+    let edgesCompiled = 0;
+    let resolvedEdges = 0;
+    let typedEdges = 0;
+    const byEdgeType: Record<string, number> = {};
 
-  interface CompiledEdgeJson {
-    source: string;
-    target: string | null;
-    targetRaw: string;
-    type: string;
-    syntax: string;
-    rationale: string | null;
-    validFrom: string | null;
-    validUntil: string | null;
-    sourceUrl: string | null;
-    locator: string | null;
-    lineNumber: number | null;
-    isCrossSpace: boolean;
-    resolved: boolean;
-  }
-
-  const jsonNodes: Array<Record<string, unknown>> = [];
-  const jsonEdges: CompiledEdgeJson[] = [];
-
-  const insertNode = db.prepare(`
-    INSERT INTO graph_nodes (
-      id, path, rel_path, space, title, stem, doc_type, is_stub, word_count,
-      epistemic_tier, source_url, locator, tags_json, aliases_json, content_sha1, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-
-  const insertEdge = db.prepare(`
-    INSERT INTO edges (
-      source_id, target_id, target_raw, edge_type, syntax, rationale,
-      valid_from, valid_until, source_url, locator, line_number,
-      is_cross_space, resolved, compiled_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `);
-
-  const txn = db.transaction(() => {
-    // Strictly derived rebuild (DIP-0004): rebuild graph_nodes & edges atomically
-    // without touching legacy `links` or `files` tables.
-    db.exec('DELETE FROM edges; DELETE FROM graph_nodes;');
-
-    for (const { id, relPath, note } of parsedEntries) {
-      insertNode.run(
-        id,
-        note.path,
-        relPath,
-        opts.space,
-        note.title,
-        note.stem,
-        note.docType,
-        note.isStub ? 1 : 0,
-        note.wordCount,
-        note.epistemicTier,
-        note.sourceUrl,
-        note.locator,
-        JSON.stringify(note.tags),
-        JSON.stringify(note.aliases),
-        note.contentSha1,
-        note.updatedAt,
-      );
-      jsonNodes.push({
-        id,
-        title: note.title,
-        relPath,
-        docType: note.docType,
-        isStub: note.isStub,
-        wordCount: note.wordCount,
-        epistemicTier: note.epistemicTier,
-        sourceUrl: note.sourceUrl,
-        locator: note.locator,
-        tags: note.tags,
-      });
+    interface CompiledEdgeJson {
+      edgeKey: string;
+      source: string;
+      target: string | null;
+      targetRaw: string;
+      type: string;
+      syntax: string;
+      rationale: string | null;
+      validFrom: string | null;
+      validUntil: string | null;
+      sourceUrl: string | null;
+      locator: string | null;
+      lineNumber: number | null;
+      isCrossSpace: boolean;
+      resolved: boolean;
     }
 
-    for (const { id, note } of parsedEntries) {
-      for (const edge of note.edges) {
-        const targetId = resolveTarget(edge.target, edge.syntax, note.path, lookup);
-        const resolved = targetId !== null;
-        insertEdge.run(
-          id,
-          targetId,
-          edge.target,
-          edge.type,
-          edge.syntax,
-          edge.rationale,
-          edge.validFrom,
-          edge.validUntil,
-          edge.sourceUrl,
-          edge.locator,
-          edge.lineNumber,
-          edge.isCrossSpace ? 1 : 0,
-          resolved ? 1 : 0,
-          compiledAt,
-        );
-        edgesCompiled++;
-        if (resolved) resolvedEdges++;
-        if (edge.type !== 'related') typedEdges++;
-        byEdgeType[edge.type] = (byEdgeType[edge.type] ?? 0) + 1;
+    const jsonNodes: Array<Record<string, unknown>> = [];
+    const jsonEdges: CompiledEdgeJson[] = [];
 
-        jsonEdges.push({
-          source: id,
-          target: targetId,
-          targetRaw: edge.target,
-          type: edge.type,
-          syntax: edge.syntax,
-          rationale: edge.rationale,
-          validFrom: edge.validFrom,
-          validUntil: edge.validUntil,
-          sourceUrl: edge.sourceUrl,
-          locator: edge.locator,
-          lineNumber: edge.lineNumber,
-          isCrossSpace: edge.isCrossSpace,
-          resolved,
+    const upsertNode = db.prepare(`
+      INSERT INTO graph_nodes (
+        id, path, rel_path, space, title, stem, doc_type, is_stub, word_count,
+        epistemic_tier, source_url, locator, tags_json, aliases_json, content_sha1, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        path = excluded.path,
+        rel_path = excluded.rel_path,
+        space = excluded.space,
+        title = excluded.title,
+        stem = excluded.stem,
+        doc_type = excluded.doc_type,
+        is_stub = excluded.is_stub,
+        word_count = excluded.word_count,
+        epistemic_tier = excluded.epistemic_tier,
+        source_url = excluded.source_url,
+        locator = excluded.locator,
+        tags_json = excluded.tags_json,
+        aliases_json = excluded.aliases_json,
+        content_sha1 = excluded.content_sha1,
+        updated_at = excluded.updated_at
+    `);
+
+    const insertEdge = db.prepare(`
+      INSERT INTO edges (
+        edge_key, source_id, target_id, target_raw, edge_type, syntax, rationale,
+        valid_from, valid_until, source_url, locator, line_number,
+        is_cross_space, resolved, compiled_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    const deleteNodeStmt = db.prepare('DELETE FROM graph_nodes WHERE id = ?');
+
+    const upsertReviewStmt = db.prepare(`
+      INSERT INTO conflict_proposals (
+        pair_key, source_id, target_id, source_sha1, target_sha1, similarity, confidence,
+        rationale, judge_model, status, created_at, reviewed_at, reviewed_by
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(pair_key) DO UPDATE SET
+        status = excluded.status,
+        rationale = excluded.rationale,
+        reviewed_at = excluded.reviewed_at,
+        reviewed_by = excluded.reviewed_by
+    `);
+
+    const scannedIds = new Set(parsedEntries.map((e) => e.id));
+    const scannedByRelPath = new Map(parsedEntries.map((e) => [e.relPath, e.id]));
+    const persistedReviews = loadConflictReviews(spaceDir);
+
+    const txn = db.transaction(() => {
+      // C1: Non-destructive node sync — only delete nodes whose source files were genuinely removed.
+      // Preserves `conflict_proposals` rows for all surviving nodes and avoids cascade wipes.
+      const existingNodeIds = (
+        db.prepare('SELECT id FROM graph_nodes').all() as Array<{ id: string }>
+      ).map((r) => r.id);
+
+      for (const oldId of existingNodeIds) {
+        if (!scannedIds.has(oldId)) {
+          deleteNodeStmt.run(oldId);
+        }
+      }
+
+      for (const { id, relPath, note } of parsedEntries) {
+        upsertNode.run(
+          id,
+          note.path,
+          relPath,
+          opts.space,
+          note.title,
+          note.stem,
+          note.docType,
+          note.isStub ? 1 : 0,
+          note.wordCount,
+          note.epistemicTier,
+          note.sourceUrl,
+          note.locator,
+          JSON.stringify(note.tags),
+          JSON.stringify(note.aliases),
+          note.contentSha1,
+          note.updatedAt,
+        );
+        jsonNodes.push({
+          id,
+          title: note.title,
+          relPath,
+          docType: note.docType,
+          isStub: note.isStub,
+          wordCount: note.wordCount,
+          epistemicTier: note.epistemicTier,
+          sourceUrl: note.sourceUrl,
+          locator: note.locator,
+          tags: note.tags,
         });
       }
-    }
-  });
 
-  txn();
-  db.close();
+      // Rebuild edges without cascading into edge_embeddings (keyed by stable edge_key)
+      db.exec('DELETE FROM edges');
 
-  const summary: CompileSummary = {
-    space: opts.space,
-    dbPath,
-    graphJsonPath,
-    filesIndexed: parsedEntries.length,
-    edgesCompiled,
-    resolvedEdges,
-    unresolvedEdges: edgesCompiled - resolvedEdges,
-    typedEdges,
-    byEdgeType,
-    compiledAt,
-    elapsedMs: Date.now() - t0,
-  };
+      for (const { id, note } of parsedEntries) {
+        for (const edge of note.edges) {
+          const targetId = resolveTarget(edge.target, edge.syntax, note.path, lookup);
+          const resolved = targetId !== null;
+          const edgeKey = computeEdgeKey({
+            sourceId: id,
+            targetRaw: edge.target,
+            edgeType: edge.type,
+            validFrom: edge.validFrom,
+            validUntil: edge.validUntil,
+          });
+          insertEdge.run(
+            edgeKey,
+            id,
+            targetId,
+            edge.target,
+            edge.type,
+            edge.syntax,
+            edge.rationale,
+            edge.validFrom,
+            edge.validUntil,
+            edge.sourceUrl,
+            edge.locator,
+            edge.lineNumber,
+            edge.isCrossSpace ? 1 : 0,
+            resolved ? 1 : 0,
+            compiledAt,
+          );
+          edgesCompiled++;
+          if (resolved) resolvedEdges++;
+          if (edge.type !== 'related') typedEdges++;
+          byEdgeType[edge.type] = (byEdgeType[edge.type] ?? 0) + 1;
 
-  fs.mkdirSync(path.dirname(graphJsonPath), { recursive: true });
-  fs.writeFileSync(
-    graphJsonPath,
-    JSON.stringify(
-      {
-        version: '2.0',
-        space: opts.space,
-        compiledAt,
-        stats: {
-          nodes: summary.filesIndexed,
-          edges: summary.edgesCompiled,
-          resolvedEdges: summary.resolvedEdges,
-          unresolvedEdges: summary.unresolvedEdges,
-          typedEdges: summary.typedEdges,
-          byEdgeType,
+          jsonEdges.push({
+            edgeKey,
+            source: id,
+            target: targetId,
+            targetRaw: edge.target,
+            type: edge.type,
+            syntax: edge.syntax,
+            rationale: edge.rationale,
+            validFrom: edge.validFrom,
+            validUntil: edge.validUntil,
+            sourceUrl: edge.sourceUrl,
+            locator: edge.locator,
+            lineNumber: edge.lineNumber,
+            isCrossSpace: edge.isCrossSpace,
+            resolved,
+          });
+        }
+      }
+
+      // Re-hydrate authoritative human conflict review decisions (DIP-0004)
+      for (const rev of persistedReviews) {
+        const srcId = scannedIds.has(rev.sourceId)
+          ? rev.sourceId
+          : rev.sourceRelPath
+            ? scannedByRelPath.get(rev.sourceRelPath)
+            : undefined;
+        const tgtId = scannedIds.has(rev.targetId)
+          ? rev.targetId
+          : rev.targetRelPath
+            ? scannedByRelPath.get(rev.targetRelPath)
+            : undefined;
+        if (!srcId || !tgtId) continue;
+        upsertReviewStmt.run(
+          rev.pairKey,
+          srcId,
+          tgtId,
+          rev.sourceSha1 ?? null,
+          rev.targetSha1 ?? null,
+          rev.similarity,
+          rev.confidence,
+          rev.rationale,
+          rev.judgeModel,
+          rev.status,
+          rev.createdAt,
+          rev.reviewedAt,
+          rev.reviewedBy,
+        );
+      }
+    });
+
+    txn();
+
+    const summary: CompileSummary = {
+      space: opts.space,
+      dbPath,
+      graphJsonPath,
+      filesIndexed: parsedEntries.length,
+      edgesCompiled,
+      resolvedEdges,
+      unresolvedEdges: edgesCompiled - resolvedEdges,
+      typedEdges,
+      byEdgeType,
+      compiledAt,
+      elapsedMs: Date.now() - t0,
+    };
+
+    writeFileAtomic(
+      graphJsonPath,
+      JSON.stringify(
+        {
+          version: '2.0',
+          space: opts.space,
+          compiledAt,
+          stats: {
+            nodes: summary.filesIndexed,
+            edges: summary.edgesCompiled,
+            resolvedEdges: summary.resolvedEdges,
+            unresolvedEdges: summary.unresolvedEdges,
+            typedEdges: summary.typedEdges,
+            byEdgeType,
+          },
+          nodes: jsonNodes,
+          edges: jsonEdges,
         },
-        nodes: jsonNodes,
-        edges: jsonEdges,
-      },
-      null,
-      2,
-    ),
-    'utf8',
-  );
+        null,
+        2,
+      ),
+    );
 
-  return summary;
+    return summary;
+  } finally {
+    db.close();
+  }
 }

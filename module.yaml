@@ -1,9 +1,9 @@
 manifest_version: 2
 name: datacortex
-version: 0.2.0
-description: "Knowledge graph — semantic search, graph statistics, link analysis, and visualization"
+version: 2.0.0-alpha.1
+description: "Knowledge graph — typed edges, link health, semantic search (QMD), and visualization"
 author: datacore-one
-repository: https://github.com/datacore-one/datacortex
+repository: https://github.com/datafund/datacortex
 license: MIT
 builtin: true
 
@@ -37,13 +37,10 @@ provides:
       description: "P2 semantic relation search over derived edge-context embeddings"
       handler: tools/index.js
     - name: propose_conflicts
-      description: "P3 candidate-conflict discovery (stages pending proposals only; never auto-asserts)"
+      description: "P3 candidate-conflict discovery (stages pending proposals only; ratification is CLI-only)"
       handler: tools/index.js
     - name: list_conflict_proposals
       description: "List P3 candidate conflict proposals awaiting or after human review"
-      handler: tools/index.js
-    - name: ratify_conflict
-      description: "Human ratification gate for P3 conflict proposals (requires human_confirmed=true)"
       handler: tools/index.js
     - name: suggest_links
       description: "Link-on-capture helper (#625): read-only outbound + inbound MOC link suggestions"
@@ -65,7 +62,13 @@ provides:
 
 dependencies: []
 
-# Python package info
+# Node / TypeScript engine (Datacortex v2 graph + QMD MCP runtime)
+node:
+  package: "@datacore-one/datacortex"
+  entry_point: dist/index.js
+  install: "npm ci && npm run build"
+
+# Legacy Python package info (hooks & lib scripts)
 python:
   package: datacortex
   entry_point: datacortex.cli.commands:cli

@@ -1,5 +1,7 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import yaml from 'js-yaml';
 import type Database from 'better-sqlite3';
 
 export const VALID_EDGE_TYPES = [
@@ -81,6 +83,37 @@ export function normalizeEpistemicTier(raw: unknown): EpistemicTierCode | null {
   return TIER_LABEL_TO_CODE[key] ?? null;
 }
 
+/**
+ * Normalize an ISO date or timestamp string (e.g. "2027-01-01T00:00:00Z") to "YYYY-MM-DD".
+ */
+export function normalizeIsoDate(raw: string | null | undefined): string | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const m = trimmed.match(/^(\d{4}-\d{2}-\d{2})/);
+  return m ? m[1] : trimmed;
+}
+
+/**
+ * Stable deterministic key for an edge across recompiles, decoupled from volatile SQLite rowids.
+ */
+export function computeEdgeKey(input: {
+  sourceId: string;
+  targetRaw: string;
+  edgeType: string;
+  validFrom?: string | null;
+  validUntil?: string | null;
+}): string {
+  const payload = [
+    input.sourceId,
+    input.targetRaw.trim().toLowerCase(),
+    input.edgeType.trim().toLowerCase(),
+    normalizeIsoDate(input.validFrom) ?? '',
+    normalizeIsoDate(input.validUntil) ?? '',
+  ].join('\0');
+  return crypto.createHash('sha1').update(payload, 'utf8').digest('hex');
+}
+
 export interface SpaceInfo {
   key: string;
   dirName: string;
@@ -91,14 +124,14 @@ export interface SpaceInfo {
   scanPaths: string[];
 }
 
-const DEFAULT_SCAN_SUBDIRS = [
+export const DEFAULT_SCAN_SUBDIRS = [
   '3-knowledge',
   '0-inbox',
   '1-active',
   '1-tracks/research',
   'journal',
   'notes/journals',
-];
+] as const;
 
 export function discoverSpaces(dataRoot: string): Record<string, SpaceInfo> {
   const spaces: Record<string, SpaceInfo> = {};
@@ -125,9 +158,104 @@ export function discoverSpaces(dataRoot: string): Record<string, SpaceInfo> {
   return spaces;
 }
 
+export interface ConflictReviewRecord {
+  pairKey: string;
+  sourceId: string;
+  targetId: string;
+  sourceRelPath?: string;
+  targetRelPath?: string;
+  sourceSha1?: string | null;
+  targetSha1?: string | null;
+  status: 'ratified' | 'rejected';
+  rationale: string;
+  similarity: number;
+  confidence: number;
+  judgeModel: string;
+  createdAt: string;
+  reviewedAt: string;
+  reviewedBy: string;
+}
+
+export function getConflictReviewsPath(spaceDir: string): string {
+  return path.join(spaceDir, '.datacore', 'conflict-reviews.yaml');
+}
+
+export function loadConflictReviews(spaceDir: string): ConflictReviewRecord[] {
+  const filePath = getConflictReviewsPath(spaceDir);
+  if (!fs.existsSync(filePath)) return [];
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const parsed = yaml.load(raw) as { reviews?: unknown } | null;
+    if (!parsed || !Array.isArray(parsed.reviews)) return [];
+    return parsed.reviews.filter(
+      (r): r is ConflictReviewRecord =>
+        Boolean(r) &&
+        typeof r === 'object' &&
+        typeof (r as ConflictReviewRecord).pairKey === 'string' &&
+        typeof (r as ConflictReviewRecord).sourceId === 'string' &&
+        typeof (r as ConflictReviewRecord).targetId === 'string' &&
+        ((r as ConflictReviewRecord).status === 'ratified' || (r as ConflictReviewRecord).status === 'rejected'),
+    );
+  } catch {
+    return [];
+  }
+}
+
+export function writeFileAtomic(targetPath: string, content: string): void {
+  fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+  const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  try {
+    fs.writeFileSync(tmpPath, content, 'utf8');
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
+export function upsertConflictReview(spaceDir: string, record: ConflictReviewRecord): void {
+  const existing = loadConflictReviews(spaceDir);
+  const byKey = new Map(existing.map((r) => [r.pairKey, r]));
+  byKey.set(record.pairKey, record);
+  const sorted = [...byKey.values()].sort((a, b) => a.pairKey.localeCompare(b.pairKey));
+  const serialized = yaml.dump(
+    {
+      version: 1,
+      description: 'Authoritative human conflict review decisions (DIP-0004)',
+      reviews: sorted,
+    },
+    { lineWidth: 120, noRefs: true },
+  );
+  writeFileAtomic(getConflictReviewsPath(spaceDir), serialized);
+}
+
+export function hasGraphNodesTable(db: Database.Database): boolean {
+  try {
+    const row = db
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='graph_nodes'")
+      .get();
+    return Boolean(row);
+  } catch {
+    return false;
+  }
+}
+
+function tableColumns(db: Database.Database, tableName: string): Set<string> {
+  try {
+    const rows = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name: string }>;
+    return new Set(rows.map((r) => r.name));
+  } catch {
+    return new Set();
+  }
+}
+
 /**
- * Create the derived v2 graph_nodes and edges tables without touching legacy tables.
- * Per DIP-0004, both tables are strictly derived and rebuildable from markdown source files.
+ * Create/migrate the derived v2 graph_nodes, edges, edge_embeddings, and conflict_proposals tables
+ * without touching legacy tables. Per DIP-0004, derived tables are rebuildable from source files.
  */
 export function ensureGraphSchema(db: Database.Database): void {
   db.exec(`
@@ -156,6 +284,7 @@ export function ensureGraphSchema(db: Database.Database): void {
 
     CREATE TABLE IF NOT EXISTS edges (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
+      edge_key TEXT NOT NULL DEFAULT '',
       source_id TEXT NOT NULL,
       target_id TEXT,
       target_raw TEXT NOT NULL,
@@ -179,17 +308,57 @@ export function ensureGraphSchema(db: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_edges_type ON edges(edge_type);
     CREATE INDEX IF NOT EXISTS idx_edges_resolved ON edges(resolved);
     CREATE INDEX IF NOT EXISTS idx_edges_temporal ON edges(valid_from, valid_until);
+  `);
 
-    -- P2: Derived, rebuildable edge-context embeddings (DIP-0004)
+  // Migrate existing `edges` table to add `edge_key` if upgrading from an earlier build
+  const edgeCols = tableColumns(db, 'edges');
+  if (!edgeCols.has('edge_key')) {
+    db.exec("ALTER TABLE edges ADD COLUMN edge_key TEXT NOT NULL DEFAULT ''");
+    const existingEdges = db
+      .prepare('SELECT id, source_id, target_raw, edge_type, valid_from, valid_until FROM edges')
+      .all() as Array<{
+      id: number;
+      source_id: string;
+      target_raw: string;
+      edge_type: string;
+      valid_from: string | null;
+      valid_until: string | null;
+    }>;
+    const upd = db.prepare('UPDATE edges SET edge_key = ? WHERE id = ?');
+    const backfill = db.transaction(() => {
+      for (const e of existingEdges) {
+        upd.run(
+          computeEdgeKey({
+            sourceId: e.source_id,
+            targetRaw: e.target_raw,
+            edgeType: e.edge_type,
+            validFrom: e.valid_from,
+            validUntil: e.valid_until,
+          }),
+          e.id,
+        );
+      }
+    });
+    backfill();
+  }
+  db.exec('CREATE INDEX IF NOT EXISTS idx_edges_key ON edges(edge_key)');
+
+  // P2: Derived, rebuildable edge-context embeddings keyed by stable `edge_key`
+  // (decoupled from volatile edges.id rowids so recompiles never wipe cached vectors).
+  const eeCols = tableColumns(db, 'edge_embeddings');
+  if (eeCols.size > 0 && !eeCols.has('edge_key')) {
+    // Strictly derived cache: safe to migrate by recreating with stable edge_key PK
+    db.exec('DROP TABLE edge_embeddings');
+  }
+  db.exec(`
     CREATE TABLE IF NOT EXISTS edge_embeddings (
-      edge_id INTEGER PRIMARY KEY,
+      edge_key TEXT PRIMARY KEY,
       context_text TEXT NOT NULL,
       context_sha1 TEXT NOT NULL,
       model TEXT NOT NULL,
       dim INTEGER NOT NULL,
       vector BLOB NOT NULL,
-      created_at TEXT NOT NULL,
-      FOREIGN KEY (edge_id) REFERENCES edges(id) ON DELETE CASCADE
+      created_at TEXT NOT NULL
     );
 
     CREATE INDEX IF NOT EXISTS idx_edge_embeddings_model ON edge_embeddings(model);
@@ -200,6 +369,8 @@ export function ensureGraphSchema(db: Database.Database): void {
       pair_key TEXT UNIQUE NOT NULL,
       source_id TEXT NOT NULL,
       target_id TEXT NOT NULL,
+      source_sha1 TEXT,
+      target_sha1 TEXT,
       similarity REAL NOT NULL,
       confidence REAL NOT NULL,
       rationale TEXT NOT NULL,
@@ -214,4 +385,12 @@ export function ensureGraphSchema(db: Database.Database): void {
 
     CREATE INDEX IF NOT EXISTS idx_conflict_proposals_status ON conflict_proposals(status);
   `);
+
+  const cpCols = tableColumns(db, 'conflict_proposals');
+  if (!cpCols.has('source_sha1')) {
+    db.exec('ALTER TABLE conflict_proposals ADD COLUMN source_sha1 TEXT');
+  }
+  if (!cpCols.has('target_sha1')) {
+    db.exec('ALTER TABLE conflict_proposals ADD COLUMN target_sha1 TEXT');
+  }
 }

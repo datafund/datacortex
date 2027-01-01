@@ -1,13 +1,28 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import yaml from 'js-yaml';
 import Database from 'better-sqlite3';
-import { ensureGraphSchema } from './schema.js';
+import {
+  computeEdgeKey,
+  ensureGraphSchema,
+  hasGraphNodesTable,
+  upsertConflictReview,
+  writeFileAtomic,
+} from './schema.js';
 import { getSpaceQmdDbPath } from './qmd.js';
 
 export class HumanConfirmationRequiredError extends Error {
   constructor(message = 'Conflict ratification requires explicit humanConfirmed: true — conflicts are never auto-asserted.') {
     super(message);
     this.name = 'HumanConfirmationRequiredError';
+  }
+}
+
+export class InvalidProposalTransitionError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'InvalidProposalTransitionError';
   }
 }
 
@@ -62,6 +77,18 @@ export function canonicalPairKey(a: string, b: string): string {
   return a < b ? `${a}::${b}` : `${b}::${a}`;
 }
 
+function sha1(text: string): string {
+  return crypto.createHash('sha1').update(text, 'utf8').digest('hex');
+}
+
+function localTodayIso(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 const STOPWORDS = new Set([
   'the', 'and', 'for', 'that', 'with', 'this', 'from', 'are', 'was', 'were', 'have', 'has',
   'had', 'not', 'but', 'all', 'can', 'will', 'one', 'use', 'used', 'using', 'into', 'when',
@@ -83,7 +110,6 @@ function tokenize(text: string): string[] {
 function readNodeExcerpt(filePath: string, maxChars = 2500): string {
   try {
     const raw = fs.readFileSync(filePath, 'utf8');
-    // Strip frontmatter if present
     const stripped = raw.startsWith('---') ? raw.replace(/^---[\s\S]*?---\s*/, '') : raw;
     return stripped.slice(0, maxChars);
   } catch {
@@ -294,8 +320,14 @@ export const defaultHeuristicConflictJudge: ConflictJudge = async (source, targe
   const tgtNeg = extractDirectiveSentence(target.content, NEGATIVE_DIRECTIVES);
   const tgtPos = extractDirectiveSentence(target.content, POSITIVE_DIRECTIVES);
 
-  const hasOpposingPolarity = Boolean((srcNeg && tgtPos) || (tgtNeg && srcPos));
-  if (!hasOpposingPolarity || shared.length < 3) {
+  let opposingPair: [string, string] | null = null;
+  if (srcNeg && tgtPos) {
+    opposingPair = [srcNeg, tgtPos];
+  } else if (srcPos && tgtNeg) {
+    opposingPair = [srcPos, tgtNeg];
+  }
+
+  if (!opposingPair || shared.length < 3) {
     return {
       isConflict: false,
       confidence: 0,
@@ -305,8 +337,8 @@ export const defaultHeuristicConflictJudge: ConflictJudge = async (source, targe
   }
 
   const sampleTerms = shared.slice(0, 5).join(', ');
-  const excerptA = (srcNeg ?? srcPos ?? '').slice(0, 120);
-  const excerptB = (tgtPos ?? tgtNeg ?? '').slice(0, 120);
+  const excerptA = opposingPair[0].slice(0, 120);
+  const excerptB = opposingPair[1].slice(0, 120);
   const confidence = Number(Math.min(0.85, 0.45 + similarity * 0.4).toFixed(3));
 
   return {
@@ -365,9 +397,15 @@ export function createGeminiConflictJudge(opts: GeminiConflictJudgeOptions): Con
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-    let res: Response;
+    let payload: {
+      candidates?: Array<{
+        content?: {
+          parts?: Array<{ text?: string }>;
+        };
+      }>;
+    };
     try {
-      res = await fetchImpl(`${endpointBase}/models/${encodeURIComponent(model)}:generateContent`, {
+      const res = await fetchImpl(`${endpointBase}/models/${encodeURIComponent(model)}:generateContent`, {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
@@ -382,22 +420,18 @@ export function createGeminiConflictJudge(opts: GeminiConflictJudgeOptions): Con
         }),
         signal: controller.signal,
       });
+
+      if (!res.ok) {
+        throw new Error(`Gemini conflict judge failed with HTTP ${res.status} (${model}).`);
+      }
+
+      // M6: Keep timeout active through body consumption so a stalled response body cannot hang
+      payload = (await res.json()) as typeof payload;
     } finally {
       clearTimeout(timer);
     }
 
-    if (!res.ok) {
-      throw new Error(`Gemini conflict judge failed with HTTP ${res.status} (${model}).`);
-    }
-
-    const payload = (await res.json()) as {
-      candidates?: Array<{
-        content?: {
-          parts?: Array<{ text?: string }>;
-        };
-      }>;
-    };
-    const rawText = payload.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
+    const rawText = payload?.candidates?.[0]?.content?.parts?.map((p) => p.text ?? '').join('') ?? '';
     if (!rawText.trim()) {
       return {
         isConflict: false,
@@ -407,18 +441,34 @@ export function createGeminiConflictJudge(opts: GeminiConflictJudgeOptions): Con
       };
     }
 
-    let parsed: { isConflict?: unknown; confidence?: unknown; rationale?: unknown };
+    let parsedRaw: unknown;
     try {
-      parsed = JSON.parse(stripJsonFence(rawText)) as {
-        isConflict?: unknown;
-        confidence?: unknown;
-        rationale?: unknown;
-      };
+      parsedRaw = JSON.parse(stripJsonFence(rawText));
     } catch {
       return {
         isConflict: false,
         confidence: 0,
         rationale: 'Unparseable JSON response from Gemini judge.',
+        judgeModel: `gemini:${model}`,
+      };
+    }
+
+    if (!parsedRaw || typeof parsedRaw !== 'object' || Array.isArray(parsedRaw)) {
+      return {
+        isConflict: false,
+        confidence: 0,
+        rationale: 'Invalid non-object JSON payload from Gemini judge.',
+        judgeModel: `gemini:${model}`,
+      };
+    }
+
+    const parsed = parsedRaw as { isConflict?: unknown; confidence?: unknown; rationale?: unknown };
+    // M6: Strict boolean validation — never coerce `"false"` into `true`
+    if (typeof parsed.isConflict !== 'boolean') {
+      return {
+        isConflict: false,
+        confidence: 0,
+        rationale: 'Invalid non-boolean isConflict field from Gemini judge.',
         judgeModel: `gemini:${model}`,
       };
     }
@@ -433,7 +483,7 @@ export function createGeminiConflictJudge(opts: GeminiConflictJudgeOptions): Con
         : 'No rationale returned by Gemini judge.';
 
     return {
-      isConflict: Boolean(parsed.isConflict),
+      isConflict: parsed.isConflict,
       confidence,
       rationale,
       judgeModel: `gemini:${model}`,
@@ -473,7 +523,6 @@ export async function proposeConflicts(
     spaceDir: opts.spaceDir,
   });
 
-  // Skip pairs that already have an asserted conflicts_with edge or any prior proposal
   const existingConflictKeys = new Set<string>();
   const conflictRows = db
     .prepare(
@@ -491,12 +540,13 @@ export async function proposeConflicts(
   );
 
   const nodeStmt = db.prepare(
-    'SELECT id, title, path, rel_path FROM graph_nodes WHERE id = ? LIMIT 1',
+    'SELECT id, title, path, rel_path, content_sha1 FROM graph_nodes WHERE id = ? LIMIT 1',
   );
   const insertStmt = db.prepare(`
     INSERT INTO conflict_proposals (
-      pair_key, source_id, target_id, similarity, confidence, rationale, judge_model, status, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)
+      pair_key, source_id, target_id, source_sha1, target_sha1,
+      similarity, confidence, rationale, judge_model, status, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
   `);
 
   const created: ConflictProposal[] = [];
@@ -511,10 +561,10 @@ export async function proposeConflicts(
     if (existingConflictKeys.has(pairKey) || existingProposalKeys.has(pairKey)) continue;
 
     const srcRow = nodeStmt.get(pair.sourceId) as
-      | { id: string; title: string; path: string; rel_path: string }
+      | { id: string; title: string; path: string; rel_path: string; content_sha1: string }
       | undefined;
     const tgtRow = nodeStmt.get(pair.targetId) as
-      | { id: string; title: string; path: string; rel_path: string }
+      | { id: string; title: string; path: string; rel_path: string; content_sha1: string }
       | undefined;
     if (!srcRow || !tgtRow) continue;
 
@@ -540,6 +590,8 @@ export async function proposeConflicts(
       pairKey,
       srcRow.id,
       tgtRow.id,
+      srcRow.content_sha1,
+      tgtRow.content_sha1,
       pair.similarity,
       verdict.confidence,
       verdict.rationale,
@@ -571,11 +623,24 @@ export async function proposeConflicts(
   return created;
 }
 
+function hasConflictProposalsTable(db: Database.Database): boolean {
+  try {
+    const row = db
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='conflict_proposals'")
+      .get();
+    return Boolean(row);
+  } catch {
+    return false;
+  }
+}
+
 export function listConflictProposals(
   db: Database.Database,
   opts: { status?: 'pending' | 'ratified' | 'rejected' | 'all'; limit?: number } = {},
 ): ConflictProposal[] {
-  ensureGraphSchema(db);
+  if (!hasGraphNodesTable(db) || !hasConflictProposalsTable(db)) {
+    return [];
+  }
   const status = opts.status ?? 'pending';
   const limit = opts.limit ?? 50;
   const whereSql = status === 'all' ? '' : 'WHERE cp.status = ?';
@@ -637,6 +702,8 @@ export interface RatifyProposalOptions {
   humanConfirmed: boolean;
   rationaleOverride?: string;
   reviewedBy?: string;
+  spaceDir?: string;
+  forceStale?: boolean;
 }
 
 export interface RatifyProposalResult {
@@ -647,11 +714,82 @@ export interface RatifyProposalResult {
   rationale: string;
 }
 
+function inferSpaceDir(sourcePath: string, sourceRelPath: string): string | null {
+  const normSource = path.resolve(sourcePath);
+  const normRel = sourceRelPath.replace(/\\/g, '/').replace(/^\/+/, '');
+  const posixSource = normSource.replace(/\\/g, '/');
+  if (normRel && posixSource.endsWith(`/${normRel}`)) {
+    return normSource.slice(0, normSource.length - normRel.length - 1);
+  }
+  return null;
+}
+
 /**
- * Human ratification gate for candidate conflict proposals.
- * Structurally refuses any call where `humanConfirmed !== true`.
- * On `ratify`, writes the typed edge to the source markdown file (DIP-0004: files are source of truth)
- * and inserts the resolved edge into SQLite `edges`.
+ * Insert a structured `conflicts_with` edge entry into YAML frontmatter so:
+ * - Target identity uses unambiguous `relPath` (safe across duplicate titles / special chars),
+ * - `valid_from` is persisted verbatim in YAML (zero temporal drift on recompile),
+ * - Body content (including any unclosed code fences) is preserved byte-for-byte.
+ */
+function upsertConflictInFrontmatter(
+  content: string,
+  entry: { target: string; rationale: string; validFrom: string },
+): { updated: string; changed: boolean } {
+  let fm: Record<string, unknown> = {};
+  let body = content;
+  let newline = content.includes('\r\n') ? '\r\n' : '\n';
+
+  if (content.startsWith('---')) {
+    const emptyMatch = content.match(/^---\r?\n---(?:\r?\n|$)/);
+    const fullMatch = emptyMatch ? null : content.match(/^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+    if (emptyMatch) {
+      body = content.slice(emptyMatch[0].length);
+    } else if (fullMatch) {
+      const loaded = yaml.load(fullMatch[1]);
+      if (loaded && typeof loaded === 'object' && !Array.isArray(loaded)) {
+        fm = loaded as Record<string, unknown>;
+      }
+      body = content.slice(fullMatch[0].length);
+    }
+  }
+
+  const edgesList: Array<Record<string, unknown>> = Array.isArray(fm.edges)
+    ? [...(fm.edges as Array<Record<string, unknown>>)]
+    : [];
+
+  const targetLower = entry.target.trim().toLowerCase();
+  const alreadyPresent = edgesList.some(
+    (e) =>
+      e &&
+      typeof e === 'object' &&
+      String(e.type ?? e.relation ?? '').toLowerCase() === 'conflicts_with' &&
+      String(e.target ?? '').replace(/^\[\[|\]\]$/g, '').trim().toLowerCase() === targetLower,
+  );
+
+  if (alreadyPresent) {
+    return { updated: content, changed: false };
+  }
+
+  edgesList.push({
+    target: entry.target,
+    type: 'conflicts_with',
+    rationale: entry.rationale,
+    valid_from: entry.validFrom,
+  });
+  fm.edges = edgesList;
+
+  const dumped = yaml.dump(fm, { lineWidth: 120, noRefs: true }).trimEnd();
+  const updated = `---${newline}${dumped.replace(/\r?\n/g, newline)}${newline}---${newline}${body}`;
+  return { updated, changed: true };
+}
+
+/**
+ * Human ratification gate for candidate conflict proposals (CLI-only).
+ * - Structurally refuses any call where `humanConfirmed !== true`.
+ * - Rejects invalid `decision` values (fail-closed) and invalid status transitions.
+ * - Verifies source file content hash against discovery snapshot before writing.
+ * - Persists review decisions to `<space>/.datacore/conflict-reviews.yaml` (DIP-0004).
+ * - On `ratify`, writes structured frontmatter edge atomically to source markdown FIRST,
+ *   then syncs SQLite `edges` with identical `target_raw`, `syntax`, and `valid_from`.
  */
 export function ratifyConflictProposal(
   db: Database.Database,
@@ -660,13 +798,17 @@ export function ratifyConflictProposal(
   if (opts.humanConfirmed !== true) {
     throw new HumanConfirmationRequiredError();
   }
+  // C2: Fail-closed decision validation before any DB or file I/O
+  if (opts.decision !== 'ratify' && opts.decision !== 'reject') {
+    throw new Error(`Invalid decision '${String(opts.decision)}'. Expected 'ratify' or 'reject'.`);
+  }
   ensureGraphSchema(db);
 
   const row = db
     .prepare(`
       SELECT cp.*,
-             s.title AS source_title, s.path AS source_path,
-             t.title AS target_title, t.path AS target_path
+             s.title AS source_title, s.path AS source_path, s.rel_path AS source_rel_path,
+             t.title AS target_title, t.path AS target_path, t.rel_path AS target_rel_path
       FROM conflict_proposals cp
       JOIN graph_nodes s ON cp.source_id = s.id
       JOIN graph_nodes t ON cp.target_id = t.id
@@ -676,12 +818,21 @@ export function ratifyConflictProposal(
     .get(opts.proposalId) as
     | {
         id: number;
+        pair_key: string;
         source_id: string;
         target_id: string;
+        source_sha1: string | null;
+        target_sha1: string | null;
+        similarity: number;
+        confidence: number;
+        judge_model: string;
+        created_at: string;
         source_title: string;
         source_path: string;
+        source_rel_path: string;
         target_title: string;
         target_path: string;
+        target_rel_path: string;
         rationale: string;
         status: string;
       }
@@ -691,14 +842,44 @@ export function ratifyConflictProposal(
     throw new Error(`Conflict proposal #${opts.proposalId} not found.`);
   }
 
+  // H4: Enforce legal state-machine transitions (`pending` -> `ratified` | `rejected` only)
+  if (row.status !== 'pending') {
+    throw new InvalidProposalTransitionError(
+      `Invalid proposal transition: proposal #${row.id} is already '${row.status}' and cannot transition to '${opts.decision}'.`,
+    );
+  }
+
   const now = new Date().toISOString();
-  const reviewer = opts.reviewedBy ?? 'owner';
+  const todayIso = localTodayIso();
+  const reviewer = (opts.reviewedBy ?? 'owner').trim() || 'owner';
   const finalRationale = (opts.rationaleOverride?.trim() || row.rationale).replace(/\s+/g, ' ');
+  const spaceDir = opts.spaceDir ?? inferSpaceDir(row.source_path, row.source_rel_path);
 
   if (opts.decision === 'reject') {
     db.prepare(
       "UPDATE conflict_proposals SET status = 'rejected', reviewed_at = ?, reviewed_by = ? WHERE id = ?",
     ).run(now, reviewer, row.id);
+
+    if (spaceDir) {
+      upsertConflictReview(spaceDir, {
+        pairKey: row.pair_key,
+        sourceId: row.source_id,
+        targetId: row.target_id,
+        sourceRelPath: row.source_rel_path,
+        targetRelPath: row.target_rel_path,
+        sourceSha1: row.source_sha1,
+        targetSha1: row.target_sha1,
+        status: 'rejected',
+        rationale: finalRationale,
+        similarity: row.similarity,
+        confidence: row.confidence,
+        judgeModel: row.judge_model,
+        createdAt: row.created_at,
+        reviewedAt: now,
+        reviewedBy: reviewer,
+      });
+    }
+
     return {
       proposalId: row.id,
       status: 'rejected',
@@ -708,13 +889,42 @@ export function ratifyConflictProposal(
     };
   }
 
-  // Ratify: append to source markdown file FIRST (DIP-0004: files are source of truth)
-  const edgeLine = `conflicts_with: [[${row.target_title}]] — ${finalRationale}`;
-  const currentContent = fs.readFileSync(row.source_path, 'utf8');
-  if (!currentContent.includes(`conflicts_with: [[${row.target_title}]]`)) {
-    const sep = currentContent.endsWith('\n') ? '' : '\n';
-    fs.writeFileSync(row.source_path, `${currentContent}${sep}\n${edgeLine}\n`, 'utf8');
+  // Ratify: verify source file exists and has not drifted since discovery
+  if (!fs.existsSync(row.source_path)) {
+    throw new Error(`Source markdown file no longer exists at ${row.source_path}; recompile space first.`);
   }
+  const currentContent = fs.readFileSync(row.source_path, 'utf8');
+  if (row.source_sha1 && !opts.forceStale) {
+    const liveSha1 = sha1(currentContent);
+    if (liveSha1 !== row.source_sha1) {
+      throw new Error(
+        `Source note '${row.source_rel_path}' was modified since proposal #${row.id} was created (stale content hash). Re-run compile + proposeConflicts before ratifying.`,
+      );
+    }
+  }
+
+  // Unambiguous target identity via target's space-relative path (immune to duplicate titles / unclosed fences)
+  const targetIdentifier = row.target_rel_path;
+  const { updated, changed } = upsertConflictInFrontmatter(currentContent, {
+    target: targetIdentifier,
+    rationale: finalRationale,
+    validFrom: todayIso,
+  });
+
+  let writtenToFile: string | null = null;
+  if (changed) {
+    writeFileAtomic(row.source_path, updated);
+    writtenToFile = row.source_path;
+  }
+
+  let edgeInserted = false;
+  const edgeKey = computeEdgeKey({
+    sourceId: row.source_id,
+    targetRaw: targetIdentifier,
+    edgeType: 'conflicts_with',
+    validFrom: todayIso,
+    validUntil: null,
+  });
 
   const tx = db.transaction(() => {
     db.prepare(
@@ -730,26 +940,48 @@ export function ratifyConflictProposal(
     if (!existingEdge) {
       db.prepare(`
         INSERT INTO edges (
-          source_id, target_id, target_raw, edge_type, syntax, rationale,
+          edge_key, source_id, target_id, target_raw, edge_type, syntax, rationale,
           valid_from, is_cross_space, resolved, compiled_at
-        ) VALUES (?, ?, ?, 'conflicts_with', 'inline-typed', ?, ?, 0, 1, ?)
+        ) VALUES (?, ?, ?, ?, 'conflicts_with', 'frontmatter', ?, ?, 0, 1, ?)
       `).run(
+        edgeKey,
         row.source_id,
         row.target_id,
-        row.target_title,
+        targetIdentifier,
         finalRationale,
-        now.slice(0, 10),
+        todayIso,
         now,
       );
+      edgeInserted = true;
     }
   });
   tx();
 
+  if (spaceDir) {
+    upsertConflictReview(spaceDir, {
+      pairKey: row.pair_key,
+      sourceId: row.source_id,
+      targetId: row.target_id,
+      sourceRelPath: row.source_rel_path,
+      targetRelPath: row.target_rel_path,
+      sourceSha1: sha1(updated),
+      targetSha1: row.target_sha1,
+      status: 'ratified',
+      rationale: finalRationale,
+      similarity: row.similarity,
+      confidence: row.confidence,
+      judgeModel: row.judge_model,
+      createdAt: row.created_at,
+      reviewedAt: now,
+      reviewedBy: reviewer,
+    });
+  }
+
   return {
     proposalId: row.id,
     status: 'ratified',
-    writtenToFile: row.source_path,
-    edgeInserted: true,
+    writtenToFile,
+    edgeInserted,
     rationale: finalRationale,
   };
 }

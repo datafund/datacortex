@@ -73,14 +73,26 @@ export function buildNodeLookupIndex(nodes: ResolvableNode[]): NodeLookupIndex {
       setIfAbsent(idx.byNormTitle, normalizeLinkKey(alias), n.id);
     }
 
-    const posixNoExt = n.relPath.replace(/\\/g, '/').replace(/\.md$/i, '');
-    const parts = posixNoExt.toLowerCase().split('/').filter(Boolean);
-    for (let k = 2; k <= Math.min(parts.length, 5); k++) {
-      setIfAbsent(idx.byRelPath, parts.slice(-k).join('/'), n.id);
+    const posixNoExt = n.relPath.replace(/\\/g, '/').replace(/\.md$/i, '').replace(/^\/+|\/+$/g, '');
+    if (posixNoExt) {
+      // Full relative path always indexed for unambiguous lookup
+      setIfAbsent(idx.byRelPath, posixNoExt.toLowerCase(), n.id);
+      const parts = posixNoExt.toLowerCase().split('/').filter(Boolean);
+      for (let k = 2; k <= Math.min(parts.length, 6); k++) {
+        setIfAbsent(idx.byRelPath, parts.slice(-k).join('/'), n.id);
+      }
     }
   }
 
   return idx;
+}
+
+function safeDecodeURIComponent(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
 }
 
 export function resolveTarget(
@@ -95,11 +107,17 @@ export function resolveTarget(
   const pagePart = cleaned.split('#', 1)[0].split('^', 1)[0].trim().replace(/\\+$/, '').trim();
   if (!pagePart) return null;
 
-  // Relative markdown link resolution against source file directory
+  // Relative/qualified markdown link resolution against source file directory.
+  // Never fall back to local basename/title matching when an explicit relative path misses
+  // (prevents cross-space links like `../../../1-team/.../target.md` binding to a local `target.md`).
   if (syntax === 'markdown-link') {
-    const resolvedAbs = path.resolve(path.dirname(sourceFilePath), decodeURIComponent(pagePart));
+    const decoded = safeDecodeURIComponent(pagePart);
+    const resolvedAbs = path.resolve(path.dirname(sourceFilePath), decoded);
     const exact = idx.byAbsPath.get(resolvedAbs.toLowerCase());
     if (exact) return exact;
+    if (/^(?:\.\.?\/|\/)/.test(decoded) || decoded.includes('/')) {
+      return null;
+    }
   }
 
   const noMd = pagePart.replace(/\.md$/i, '');
@@ -109,6 +127,10 @@ export function resolveTarget(
   if (posix.includes('/')) {
     const relHit = idx.byRelPath.get(posix.toLowerCase());
     if (relHit) return relHit;
+    // Qualified relative path (`../...`) must stay unresolved if not matched
+    if (posix.startsWith('../') || posix.startsWith('./')) {
+      return null;
+    }
   }
 
   const base = posix.includes('/') ? posix.slice(posix.lastIndexOf('/') + 1).trim() : posix;

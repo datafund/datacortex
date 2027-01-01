@@ -57,4 +57,58 @@ describe('#625 Link-on-capture suggestion helper (read-only proposals)', () => {
     db.close();
     fs.rmSync(root, { recursive: true, force: true });
   });
+
+  it('enforces spaceDir containment (rejecting traversal, symlinks, non-md) and allows high-degree content notes as outbound targets (C3, H5, M8)', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'datacortex-suggest-sec-'));
+    const spaceDir = path.join(root, '0-personal');
+    const outsideDir = path.join(root, 'outside');
+    const zettelDir = path.join(spaceDir, '3-knowledge', 'zettel');
+    fs.mkdirSync(zettelDir, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+
+    const outsideSecret = path.join(outsideDir, 'secret.md');
+    fs.writeFileSync(outsideSecret, `---\ntitle: Secret Outside\n---\nPrivate.\n`);
+    const symlinkEscape = path.join(zettelDir, 'escape.md');
+    fs.symlinkSync(outsideSecret, symlinkEscape);
+    const nonMdFile = path.join(zettelDir, 'data.txt');
+    fs.writeFileSync(nonMdFile, 'plain text');
+
+    // Create a well-connected content note (outDegree >= 5, NOT an MOC/index)
+    for (let i = 1; i <= 5; i++) {
+      fs.writeFileSync(path.join(zettelDir, `leaf-${i}.md`), `---\ntitle: Leaf ${i}\n---\nLeaf.\n`);
+    }
+    fs.writeFileSync(
+      path.join(zettelDir, 'core-egress.md'),
+      `---\ntitle: Core Egress Design\ntags: [security, egress]\n---\nLinks [[Leaf 1]] [[Leaf 2]] [[Leaf 3]] [[Leaf 4]] [[Leaf 5]].\n`,
+    );
+
+    compileSpace({ dataRoot: root, space: 'personal', spaceDir });
+    const db = new Database(path.join(spaceDir, '.datacore', 'knowledge.db'), { readonly: true });
+
+    // C3: absolute outside path, traversal, symlink escape, and non-md all rejected
+    await expect(suggestLinks({ db, spaceDir, notePath: outsideSecret })).rejects.toThrow(/space|outside/i);
+    await expect(suggestLinks({ db, spaceDir, notePath: path.join(zettelDir, '../../../outside/secret.md') })).rejects.toThrow(/space|outside/i);
+    await expect(suggestLinks({ db, spaceDir, notePath: symlinkEscape })).rejects.toThrow(/space|outside/i);
+    await expect(suggestLinks({ db, spaceDir, notePath: nonMdFile })).rejects.toThrow(/\.md|markdown/i);
+
+    // M8: well-connected content note (outDegree >= 5) is STILL suggested as an outbound target
+    const res = await suggestLinks({
+      db,
+      spaceDir,
+      title: 'New Egress Policy',
+      content: 'Extends Core Egress Design with security rules.',
+    });
+    expect(res.outbound.map((o) => o.targetTitle)).toContain('Core Egress Design');
+
+    db.close();
+
+    // H5: uncompiled DB throws clear message instead of raw SQLite no such table
+    const emptyDb = new Database(':memory:');
+    await expect(
+      suggestLinks({ db: emptyDb, spaceDir, title: 'T', content: 'C' }),
+    ).rejects.toThrow(/compile/i);
+    emptyDb.close();
+
+    fs.rmSync(root, { recursive: true, force: true });
+  });
 });

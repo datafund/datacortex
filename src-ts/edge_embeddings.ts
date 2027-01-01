@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type Database from 'better-sqlite3';
-import { ensureGraphSchema, type EdgeType } from './schema.js';
+import { ensureGraphSchema, hasGraphNodesTable, type EdgeType } from './schema.js';
 import { isTemporallyActive } from './queries.js';
 
 export interface EdgeEmbedder {
@@ -93,7 +93,9 @@ export interface CompileEdgeEmbeddingsResult {
 
 /**
  * Compile derived, rebuildable edge-context embeddings into SQLite `edge_embeddings`.
- * Incrementally skips unchanged edges based on (context_sha1, model) and prunes orphans.
+ * Keyed by stable `edge_key` so graph recompilation never invalidates unchanged vectors.
+ * Incrementally skips unchanged edges based on (context_sha1, model) and prunes true orphans
+ * against the complete `edges` table (never against a filtered/limited selection).
  */
 export async function compileEdgeEmbeddings(
   db: Database.Database,
@@ -104,30 +106,37 @@ export async function compileEdgeEmbeddings(
   const onlyTyped = opts.onlyTyped ?? false;
   const onlyResolved = opts.onlyResolved ?? false;
   const force = opts.force ?? false;
-  const batchSize = opts.batchSize ?? 64;
+  const batchSize = opts.batchSize && Number.isFinite(opts.batchSize) && opts.batchSize > 0
+    ? Math.floor(opts.batchSize)
+    : 64;
 
-  const whereClauses: string[] = [];
+  const whereClauses: string[] = ["e.edge_key != ''"];
   if (onlyTyped) whereClauses.push("e.edge_type != 'related'");
   if (onlyResolved) whereClauses.push('e.resolved = 1');
-  const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
-  const limitSql = opts.limit && opts.limit > 0 ? `LIMIT ${Math.floor(opts.limit)}` : '';
+  const whereSql = `WHERE ${whereClauses.join(' AND ')}`;
 
-  const rows = db
-    .prepare(`
-      SELECT e.id AS edge_id,
-             s.title AS source_title,
-             e.edge_type,
-             COALESCE(t.title, e.target_raw) AS target_title,
-             e.rationale
-      FROM edges e
-      JOIN graph_nodes s ON e.source_id = s.id
-      LEFT JOIN graph_nodes t ON e.target_id = t.id
-      ${whereSql}
-      ORDER BY e.id ASC
-      ${limitSql}
-    `)
-    .all() as Array<{
-    edge_id: number;
+  const hasLimit =
+    opts.limit !== undefined && Number.isFinite(opts.limit) && Math.floor(opts.limit) > 0;
+  const limitVal = hasLimit ? Math.floor(opts.limit!) : null;
+
+  const selectSql = `
+    SELECT e.edge_key,
+           s.title AS source_title,
+           e.edge_type,
+           COALESCE(t.title, e.target_raw) AS target_title,
+           e.rationale
+    FROM edges e
+    JOIN graph_nodes s ON e.source_id = s.id
+    LEFT JOIN graph_nodes t ON e.target_id = t.id
+    ${whereSql}
+    ORDER BY e.id ASC
+    ${hasLimit ? 'LIMIT ?' : ''}
+  `;
+
+  const rows = (
+    hasLimit ? db.prepare(selectSql).all(limitVal) : db.prepare(selectSql).all()
+  ) as Array<{
+    edge_key: string;
     source_title: string;
     edge_type: string;
     target_title: string;
@@ -135,22 +144,33 @@ export async function compileEdgeEmbeddings(
   }>;
 
   const existingRows = db
-    .prepare('SELECT edge_id, context_sha1, model FROM edge_embeddings')
-    .all() as Array<{ edge_id: number; context_sha1: string; model: string }>;
-  const existingMap = new Map(existingRows.map((r) => [r.edge_id, r]));
+    .prepare('SELECT edge_key, context_sha1, model FROM edge_embeddings')
+    .all() as Array<{ edge_key: string; context_sha1: string; model: string }>;
+  const existingMap = new Map(existingRows.map((r) => [r.edge_key, r]));
 
-  const activeEdgeIds = new Set(rows.map((r) => r.edge_id));
-  const orphanIds: number[] = [];
+  // H2: Orphan detection MUST check the complete live `edges` table, never the filtered/limited slice
+  const allLiveEdgeKeys = new Set(
+    (
+      db.prepare("SELECT DISTINCT edge_key FROM edges WHERE edge_key != ''").all() as Array<{
+        edge_key: string;
+      }>
+    ).map((r) => r.edge_key),
+  );
+  const orphanKeys: string[] = [];
   for (const r of existingRows) {
-    if (!activeEdgeIds.has(r.edge_id)) {
-      orphanIds.push(r.edge_id);
+    if (!allLiveEdgeKeys.has(r.edge_key)) {
+      orphanKeys.push(r.edge_key);
     }
   }
 
-  const toEmbed: Array<{ edgeId: number; contextText: string; contextSha1: string }> = [];
+  const seenCandidates = new Set<string>();
+  const toEmbed: Array<{ edgeKey: string; contextText: string; contextSha1: string }> = [];
   let skipped = 0;
 
   for (const r of rows) {
+    if (seenCandidates.has(r.edge_key)) continue;
+    seenCandidates.add(r.edge_key);
+
     const contextText = formatEdgeContext({
       sourceTitle: r.source_title,
       edgeType: r.edge_type,
@@ -158,18 +178,18 @@ export async function compileEdgeEmbeddings(
       rationale: r.rationale,
     });
     const contextSha1 = sha1(contextText);
-    const prev = existingMap.get(r.edge_id);
+    const prev = existingMap.get(r.edge_key);
     if (!force && prev && prev.context_sha1 === contextSha1 && prev.model === embedder.model) {
       skipped++;
       continue;
     }
-    toEmbed.push({ edgeId: r.edge_id, contextText, contextSha1 });
+    toEmbed.push({ edgeKey: r.edge_key, contextText, contextSha1 });
   }
 
   const upsertStmt = db.prepare(`
-    INSERT INTO edge_embeddings (edge_id, context_text, context_sha1, model, dim, vector, created_at)
+    INSERT INTO edge_embeddings (edge_key, context_text, context_sha1, model, dim, vector, created_at)
     VALUES (?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(edge_id) DO UPDATE SET
+    ON CONFLICT(edge_key) DO UPDATE SET
       context_text = excluded.context_text,
       context_sha1 = excluded.context_sha1,
       model = excluded.model,
@@ -177,7 +197,7 @@ export async function compileEdgeEmbeddings(
       vector = excluded.vector,
       created_at = excluded.created_at
   `);
-  const deleteStmt = db.prepare('DELETE FROM edge_embeddings WHERE edge_id = ?');
+  const deleteStmt = db.prepare('DELETE FROM edge_embeddings WHERE edge_key = ?');
 
   const now = new Date().toISOString();
   let embedded = 0;
@@ -194,7 +214,7 @@ export async function compileEdgeEmbeddings(
         if (!vec || vec.length === 0) continue;
         const buf = toFloat32Buffer(vec);
         upsertStmt.run(
-          batch[j].edgeId,
+          batch[j].edgeKey,
           batch[j].contextText,
           batch[j].contextSha1,
           embedder.model,
@@ -208,9 +228,9 @@ export async function compileEdgeEmbeddings(
     tx();
   }
 
-  if (orphanIds.length > 0) {
+  if (orphanKeys.length > 0) {
     const pruneTx = db.transaction(() => {
-      for (const id of orphanIds) deleteStmt.run(id);
+      for (const k of orphanKeys) deleteStmt.run(k);
     });
     pruneTx();
   }
@@ -222,16 +242,17 @@ export async function compileEdgeEmbeddings(
   return {
     derived: true,
     model: embedder.model,
-    candidates: rows.length,
+    candidates: seenCandidates.size,
     embedded,
     skipped,
-    pruned: orphanIds.length,
+    pruned: orphanKeys.length,
     totalStored,
   };
 }
 
 export interface SemanticEdgeHit {
   edgeId: number;
+  edgeKey: string;
   sourceId: string;
   sourceTitle: string;
   sourcePath: string;
@@ -253,9 +274,23 @@ export interface SearchEdgesOptions {
   minScore?: number;
 }
 
+function hasEdgeEmbeddingsTable(db: Database.Database): boolean {
+  try {
+    const row = db
+      .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='edge_embeddings'")
+      .get();
+    if (!row) return false;
+    const cols = db.prepare('PRAGMA table_info(edge_embeddings)').all() as Array<{ name: string }>;
+    return cols.some((c) => c.name === 'edge_key');
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Semantic relation search over compiled edge-context embeddings.
  * Discovery tool only — filters by edge type and GateMem temporal validity (`asOf`).
+ * Safe to run on read-only SQLite connections.
  */
 export async function searchEdgesSemantic(
   db: Database.Database,
@@ -263,7 +298,9 @@ export async function searchEdgesSemantic(
   query: string,
   opts: SearchEdgesOptions = {},
 ): Promise<SemanticEdgeHit[]> {
-  ensureGraphSchema(db);
+  if (!hasGraphNodesTable(db) || !hasEdgeEmbeddingsTable(db)) {
+    return [];
+  }
   const limit = opts.limit ?? 10;
   const minScore = opts.minScore ?? -1;
   const typeFilter = opts.edgeTypes && opts.edgeTypes.length > 0 ? new Set<string>(opts.edgeTypes) : null;
@@ -274,7 +311,8 @@ export async function searchEdgesSemantic(
 
   const rows = db
     .prepare(`
-      SELECT ee.edge_id,
+      SELECT e.id AS edge_id,
+             ee.edge_key,
              ee.context_text,
              ee.vector,
              e.source_id,
@@ -288,13 +326,14 @@ export async function searchEdgesSemantic(
              e.valid_from,
              e.valid_until
       FROM edge_embeddings ee
-      JOIN edges e ON ee.edge_id = e.id
+      JOIN edges e ON ee.edge_key = e.edge_key
       JOIN graph_nodes s ON e.source_id = s.id
       LEFT JOIN graph_nodes t ON e.target_id = t.id
       WHERE ee.model = ?
     `)
     .all(embedder.model) as Array<{
     edge_id: number;
+    edge_key: string;
     context_text: string;
     vector: Buffer;
     source_id: string;
@@ -318,6 +357,7 @@ export async function searchEdgesSemantic(
     if (score < minScore) continue;
     hits.push({
       edgeId: r.edge_id,
+      edgeKey: r.edge_key,
       sourceId: r.source_id,
       sourceTitle: r.source_title,
       sourcePath: r.source_path,
@@ -348,6 +388,7 @@ export function resolveCachedQmdEmbedModelPath(modelCacheDir?: string): string {
 /**
  * Local GGUF embedder reusing QMD's cached `embeddinggemma-300M-Q8_0.gguf` via `node-llama-cpp`.
  * Zero extra model downloads and zero Python/PyTorch cold start.
+ * Guards partial initialization and independently disposes every native resource.
  */
 export async function createLocalGgufEmbedder(opts: {
   modelPath?: string;
@@ -360,13 +401,48 @@ export async function createLocalGgufEmbedder(opts: {
     );
   }
   const { getLlama, LlamaLogLevel } = await import('node-llama-cpp');
-  const llama = await getLlama({ logLevel: LlamaLogLevel.error });
-  const model = await llama.loadModel({ modelPath });
-  const context = await model.createEmbeddingContext();
+  let llama: Awaited<ReturnType<typeof getLlama>> | null = null;
+  let model: Awaited<ReturnType<Awaited<ReturnType<typeof getLlama>>['loadModel']>> | null = null;
+  let context: Awaited<
+    ReturnType<Awaited<ReturnType<Awaited<ReturnType<typeof getLlama>>['loadModel']>>['createEmbeddingContext']>
+  > | null = null;
+
+  const safeDisposeAll = async (): Promise<void> => {
+    const errors: unknown[] = [];
+    for (const resource of [context, model, llama]) {
+      if (!resource) continue;
+      try {
+        await resource.dispose();
+      } catch (err) {
+        errors.push(err);
+      }
+    }
+    context = null;
+    model = null;
+    llama = null;
+    if (errors.length > 0) {
+      // Throw only after every teardown attempt has completed
+      throw errors[0];
+    }
+  };
+
+  try {
+    llama = await getLlama({ logLevel: LlamaLogLevel.error });
+    model = await llama.loadModel({ modelPath });
+    context = await model.createEmbeddingContext();
+  } catch (err) {
+    try {
+      await safeDisposeAll();
+    } catch {
+      // preserve original init error
+    }
+    throw err;
+  }
 
   return {
     model: opts.modelName ?? DEFAULT_MODEL_ID,
     async embedBatch(texts: string[], embedOpts?: { isQuery?: boolean }): Promise<number[][]> {
+      if (!context) throw new Error('Embedder has already been disposed.');
       const results: number[][] = [];
       for (const text of texts) {
         const formatted = embedOpts?.isQuery
@@ -378,9 +454,7 @@ export async function createLocalGgufEmbedder(opts: {
       return results;
     },
     async dispose(): Promise<void> {
-      await context.dispose();
-      await model.dispose();
-      await llama.dispose();
+      await safeDisposeAll();
     },
   };
 }

@@ -3,7 +3,7 @@ import path from 'node:path';
 import type Database from 'better-sqlite3';
 import { parseNote } from './parser.js';
 import { querySpaceQmd, type QmdSearchHit } from './qmd.js';
-import type { EdgeType } from './schema.js';
+import { hasGraphNodesTable, type EdgeType } from './schema.js';
 
 export interface OutboundLinkSuggestion {
   targetId: string;
@@ -44,6 +44,8 @@ export interface SuggestLinksOptions {
   qmdSearch?: (query: string, limit: number) => Promise<QmdSearchHit[]>;
 }
 
+const MAX_NOTE_BYTES = 2 * 1024 * 1024; // 2 MiB guard against oversized/non-note files
+
 const STOPWORDS = new Set([
   'the', 'and', 'for', 'that', 'with', 'this', 'from', 'are', 'was', 'were', 'have', 'has',
   'not', 'but', 'all', 'can', 'will', 'one', 'use', 'used', 'using', 'into', 'when', 'where',
@@ -64,7 +66,6 @@ function tokenize(text: string): Set<string> {
 }
 
 function inferEdgeType(noteText: string, targetTitle: string): { type: EdgeType; rationale: string } {
-  // Only infer a typed relation when the cue appears in a sentence mentioning the target's key terms
   const targetTokens = Array.from(tokenize(targetTitle)).filter((t) => t.length >= 4);
   const sentences = noteText.split(/(?<=[.!?])\s+|\n+/);
   const relevantText =
@@ -123,18 +124,83 @@ function formatOutboundSnippet(targetTitle: string, edgeType: EdgeType, draftRat
 }
 
 /**
- * Link-on-capture suggestion helper (#625 / ENG-2026-12-31-179).
+ * C3: Validate and canonicalize `notePath` so callers can never read files outside `spaceDir`,
+ * escape via symlinks, open non-regular files (FIFOs/dirs), or read non-markdown/oversized files.
+ */
+function resolveContainedMarkdownPath(spaceDir: string, notePath: string): {
+  resolvedPath: string;
+  realPath: string | null;
+} {
+  if (!fs.existsSync(spaceDir)) {
+    throw new Error(`Space directory does not exist: ${spaceDir}`);
+  }
+  const realSpace = fs.realpathSync(spaceDir);
+  const candidate = path.isAbsolute(notePath)
+    ? path.resolve(notePath)
+    : path.resolve(realSpace, notePath);
+
+  if (path.extname(candidate).toLowerCase() !== '.md') {
+    throw new Error(`note_path must be a markdown (.md) file: ${notePath}`);
+  }
+
+  const isInside = (target: string): boolean =>
+    target === realSpace || target.startsWith(realSpace + path.sep);
+
+  if (fs.existsSync(candidate)) {
+    const realTarget = fs.realpathSync(candidate);
+    if (!isInside(realTarget)) {
+      throw new Error(`note_path resolves outside the requested space directory: ${notePath}`);
+    }
+    const stat = fs.statSync(realTarget);
+    if (!stat.isFile()) {
+      throw new Error(`note_path must be a regular file: ${notePath}`);
+    }
+    if (stat.size > MAX_NOTE_BYTES) {
+      throw new Error(`note_path exceeds maximum size (${MAX_NOTE_BYTES} bytes): ${notePath}`);
+    }
+    return { resolvedPath: candidate, realPath: realTarget };
+  }
+
+  // Even for non-existent draft paths, enforce lexical containment (and parent realpath if present)
+  const normSpace = path.resolve(spaceDir);
+  const inLexical =
+    candidate.startsWith(normSpace + path.sep) || candidate.startsWith(realSpace + path.sep);
+  if (!inLexical) {
+    throw new Error(`note_path is outside the requested space directory: ${notePath}`);
+  }
+  const parent = path.dirname(candidate);
+  if (fs.existsSync(parent)) {
+    const realParent = fs.realpathSync(parent);
+    if (!isInside(realParent)) {
+      throw new Error(`note_path parent resolves outside the requested space directory: ${notePath}`);
+    }
+  }
+  return { resolvedPath: candidate, realPath: null };
+}
+
+/**
+ * Link-on-capture suggestion helper (#625).
  * Proposes >=1 outbound related note (with suggested edge type + draft rationale)
  * and >=1 inbound MOC/index/hub entry point for a newly captured or unlinked note.
  * Strictly read-only: human confirms before any edit is written.
  */
 export async function suggestLinks(opts: SuggestLinksOptions): Promise<SuggestLinksResult> {
+  if (!hasGraphNodesTable(opts.db)) {
+    throw new Error('Compiled graph not built yet. Run datacortex compile first.');
+  }
+
   const limit = opts.limit ?? 5;
   let rawContent = opts.content ?? '';
-  let resolvedPath = opts.notePath ? path.resolve(opts.notePath) : null;
+  let resolvedPath: string | null = null;
+  let realNotePath: string | null = null;
 
-  if (resolvedPath && !rawContent && fs.existsSync(resolvedPath)) {
-    rawContent = fs.readFileSync(resolvedPath, 'utf8');
+  if (opts.notePath) {
+    const checked = resolveContainedMarkdownPath(opts.spaceDir, opts.notePath);
+    resolvedPath = checked.resolvedPath;
+    realNotePath = checked.realPath;
+    if (!rawContent && realNotePath) {
+      rawContent = fs.readFileSync(realNotePath, 'utf8');
+    }
   }
 
   const parsed = parseNote(resolvedPath ?? 'untitled.md', rawContent);
@@ -158,17 +224,24 @@ export async function suggestLinks(opts: SuggestLinksOptions): Promise<SuggestLi
     tags_json: string;
   }>;
 
-  const nodeByPath = new Map(allNodes.map((n) => [n.path, n]));
-  const selfNode = resolvedPath ? nodeByPath.get(resolvedPath) : undefined;
+  const nodeByPath = new Map<string, (typeof allNodes)[number]>();
+  for (const n of allNodes) {
+    nodeByPath.set(n.path, n);
+    try {
+      nodeByPath.set(fs.realpathSync(n.path), n);
+    } catch {
+      // ignore if path no longer exists
+    }
+  }
+  const selfNode = (realNotePath ? nodeByPath.get(realNotePath) : undefined)
+    ?? (resolvedPath ? nodeByPath.get(resolvedPath) : undefined);
 
-  // Degree counts for hub / MOC identification
   const outDegreeMap = new Map<string, number>();
   const outDegRows = opts.db
     .prepare('SELECT source_id, COUNT(*) AS cnt FROM edges WHERE resolved = 1 GROUP BY source_id')
     .all() as Array<{ source_id: string; cnt: number }>;
   for (const r of outDegRows) outDegreeMap.set(r.source_id, r.cnt);
 
-  // Existing inbound linkers to self (so we don't suggest a hub that already links to self)
   const existingInboundIds = new Set<string>();
   if (selfNode) {
     const inRows = opts.db
@@ -177,7 +250,6 @@ export async function suggestLinks(opts: SuggestLinksOptions): Promise<SuggestLi
     for (const r of inRows) existingInboundIds.add(r.source_id);
   }
 
-  // Gather QMD recall hits if available (fast lex mode by default so capture stays snappy)
   const qmdScores = new Map<string, number>();
   const queryText = `${noteTitle} ${Array.from(noteTags).slice(0, 6).join(' ')}`.trim();
   try {
@@ -192,7 +264,8 @@ export async function suggestLinks(opts: SuggestLinksOptions): Promise<SuggestLi
     // QMD index optional; fall back cleanly to graph metadata + lexical overlap
   }
 
-  const isHubNode = (n: (typeof allNodes)[number]): boolean => {
+  // Separate explicit MOC/index pages from well-connected content notes (M8)
+  const isExplicitMoc = (n: (typeof allNodes)[number]): boolean => {
     const lowerStem = n.stem.toLowerCase();
     const lowerTitle = n.title.toLowerCase();
     const lowerType = (n.doc_type || '').toLowerCase();
@@ -201,8 +274,11 @@ export async function suggestLinks(opts: SuggestLinksOptions): Promise<SuggestLi
     if (lowerTitle.includes('index') || lowerTitle.includes('moc') || lowerTitle.includes('map of content')) {
       return true;
     }
-    return (outDegreeMap.get(n.id) ?? 0) >= 5;
+    return false;
   };
+
+  const isInboundHub = (n: (typeof allNodes)[number]): boolean =>
+    isExplicitMoc(n) || (outDegreeMap.get(n.id) ?? 0) >= 5;
 
   const outboundCandidates: OutboundLinkSuggestion[] = [];
   const inboundCandidates: InboundHubSuggestion[] = [];
@@ -210,6 +286,7 @@ export async function suggestLinks(opts: SuggestLinksOptions): Promise<SuggestLi
   const noteDir = resolvedPath ? path.dirname(resolvedPath) : '';
 
   for (const n of allNodes) {
+    if (selfNode && n.id === selfNode.id) continue;
     if (resolvedPath && n.path === resolvedPath) continue;
     if (n.title.toLowerCase() === noteTitle.toLowerCase()) continue;
 
@@ -223,16 +300,17 @@ export async function suggestLinks(opts: SuggestLinksOptions): Promise<SuggestLi
 
     const qmdScore = qmdScores.get(n.path) ?? 0;
     const sameDirBonus = noteDir && path.dirname(n.path) === noteDir ? 0.15 : 0;
-    const hub = isHubNode(n);
+    const explicitMoc = isExplicitMoc(n);
+    const hub = isInboundHub(n);
 
     const baseScore = qmdScore * 2.0 + tagOverlap * 0.6 + tokenOverlap * 0.45 + sameDirBonus;
 
-    // Outbound suggestions: prefer concrete content notes (non-MOC) not already linked
+    // Outbound suggestions: all content notes (including well-connected ones, excluding explicit MOCs)
     const alreadyLinked =
       existingTargetsLower.has(n.title.toLowerCase()) ||
       existingTargetsLower.has(n.stem.toLowerCase());
 
-    if (!alreadyLinked && !hub && baseScore > 0.25) {
+    if (!alreadyLinked && !explicitMoc && baseScore > 0.25) {
       const { type, rationale } = inferEdgeType(rawContent, n.title);
       outboundCandidates.push({
         targetId: n.id,
@@ -249,16 +327,11 @@ export async function suggestLinks(opts: SuggestLinksOptions): Promise<SuggestLi
     // Inbound suggestions: MOC / index / high-degree hub notes that don't yet link to this note
     if (hub && !existingInboundIds.has(n.id)) {
       const outDeg = outDegreeMap.get(n.id) ?? 0;
-      const isExplicitIndex =
-        n.doc_type.toLowerCase() === 'moc' ||
-        n.stem.toLowerCase() === '_index' ||
-        n.title.toLowerCase().includes('index') ||
-        n.title.toLowerCase().includes('moc');
-      const hubBonus = isExplicitIndex ? 0.5 : 0.2;
+      const hubBonus = explicitMoc ? 0.5 : 0.2;
       const hubScore = baseScore + hubBonus + Math.min(0.4, outDeg * 0.02);
       if (hubScore > 0.4) {
         const reasons: string[] = [];
-        if (isExplicitIndex) reasons.push('MOC/index entry point');
+        if (explicitMoc) reasons.push('MOC/index entry point');
         else reasons.push(`hub (${outDeg} outbound links)`);
         if (tagOverlap > 0) reasons.push(`${tagOverlap} shared tag(s)`);
         if (tokenOverlap > 0) reasons.push(`${tokenOverlap} shared topic term(s)`);
