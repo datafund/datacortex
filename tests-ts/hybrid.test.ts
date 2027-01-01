@@ -138,6 +138,14 @@ Mesh VPN connecting fleet hosts securely.
     const cols = resolveQmdCollections(spaceDir);
     expect(cols.knowledge.ignore).toEqual(QMD_IGNORE_PATTERNS);
 
+    // Explicit ignore: [] in manifest is respected rather than overwritten
+    fs.writeFileSync(
+      path.join(spaceDir, '.datacore', 'qmd-collections.json'),
+      JSON.stringify({ collections: { knowledge: { path: path.join(spaceDir, '3-knowledge'), pattern: '**/*.md', ignore: [] } } }),
+    );
+    const colsExplicitEmpty = resolveQmdCollections(spaceDir);
+    expect(colsExplicitEmpty.knowledge.ignore).toEqual([]);
+
     db.close();
     fs.rmSync(root, { recursive: true, force: true });
   });

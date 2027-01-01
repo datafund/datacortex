@@ -81,7 +81,7 @@ export function resolveQmdCollections(
         for (const [k, v] of Object.entries(parsed.collections)) {
           normalized[k] = {
             ...v,
-            ignore: Array.isArray(v.ignore) && v.ignore.length > 0 ? v.ignore : [...QMD_IGNORE_PATTERNS],
+            ignore: Array.isArray(v.ignore) ? v.ignore : [...QMD_IGNORE_PATTERNS],
           };
         }
         return normalized;

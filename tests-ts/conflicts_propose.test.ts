@@ -570,6 +570,43 @@ describe('P3: Candidate-conflict detection with mandatory human ratification gat
     const cdAfterNeg = db2.prepare('SELECT id FROM conflict_proposals WHERE id = ?').get(cdProps[0].id);
     expect(cdAfterNeg).toBeUndefined();
 
+    // Wave 3c: Concurrent multi-process upsertConflictReview serializes cleanly via kernel lock without losing updates or leaving .lock files
+    const { spawn } = await import('node:child_process');
+    const concSpaceDir = path.join(root, 'conc-space');
+    fs.mkdirSync(path.join(concSpaceDir, '.datacore'), { recursive: true });
+    const distSchemaUrl = new URL('../dist/schema.js', import.meta.url).href;
+    const spawnWriter = (idx: number) =>
+      new Promise<void>((resolve, reject) => {
+        const script = `
+          import { upsertConflictReview } from ${JSON.stringify(distSchemaUrl)};
+          for (let j = 0; j < 4; j++) {
+            upsertConflictReview(${JSON.stringify(concSpaceDir)}, {
+              pairKey: 'p' + ${idx} + '-' + j,
+              sourceId: 's' + ${idx},
+              targetId: 't' + j,
+              sourceRelPath: 'a.md',
+              targetRelPath: 'b.md',
+              status: 'rejected',
+              rationale: 'concurrent ' + ${idx} + '-' + j,
+              similarity: 0.8,
+              confidence: 0.8,
+              judgeModel: 'test',
+              createdAt: '2027-01-01T00:00:00.000Z',
+              reviewedAt: '2027-01-01T00:00:00.000Z',
+              reviewedBy: 'reviewer',
+            });
+          }
+        `;
+        const child = spawn(process.execPath, ['--input-type=module', '-e', script], { stdio: 'pipe' });
+        let stderr = '';
+        child.stderr.on('data', (d) => (stderr += d.toString()));
+        child.on('exit', (code) => (code === 0 ? resolve() : reject(new Error(`writer ${idx} failed (${code}): ${stderr}`))));
+      });
+    await Promise.all([spawnWriter(1), spawnWriter(2), spawnWriter(3)]);
+    const merged = loadConflictReviews(concSpaceDir);
+    expect(merged.length).toBe(12);
+    expect(fs.existsSync(path.join(concSpaceDir, '.datacore', 'conflict-reviews.yaml.lock'))).toBe(false);
+
     db2.close();
     fs.rmSync(root, { recursive: true, force: true });
   });

@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import yaml from 'js-yaml';
-import type Database from 'better-sqlite3';
+import Database from 'better-sqlite3';
 
 export const VALID_EDGE_TYPES = [
   'related',
@@ -264,74 +265,79 @@ export function writeFileAtomic(targetPath: string, content: string): void {
   }
 }
 
-function isPidAlive(pid: number): boolean {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
+function withReviewLock<T>(reviewsPath: string, fn: () => T): T {
+  const parentDir = path.dirname(reviewsPath);
+  fs.mkdirSync(parentDir, { recursive: true });
+  let canonicalTarget: string;
   try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException)?.code;
-    // EPERM means the process exists under another user; only ESRCH proves it is gone
-    return code === 'EPERM';
+    canonicalTarget = path.join(fs.realpathSync(parentDir), path.basename(reviewsPath));
+  } catch {
+    canonicalTarget = path.resolve(reviewsPath);
   }
-}
+  const uid = typeof process.getuid === 'function' ? String(process.getuid()) : 'u';
+  const key = crypto.createHash('sha1').update(canonicalTarget).digest('hex').slice(0, 16);
+  const lockDir = path.join(os.tmpdir(), `datacortex-locks-${uid}`);
+  fs.mkdirSync(lockDir, { recursive: true, mode: 0o700 });
+  const dirStat = fs.lstatSync(lockDir);
+  if (
+    !dirStat.isDirectory() ||
+    dirStat.isSymbolicLink() ||
+    (typeof process.getuid === 'function' && dirStat.uid !== process.getuid())
+  ) {
+    throw new Error(`Unsafe lock directory: ${lockDir}`);
+  }
+  try {
+    fs.chmodSync(lockDir, 0o700);
+  } catch {
+    // ignore on platforms without POSIX chmod
+  }
 
-function withFileLock<T>(lockPath: string, fn: () => T): T {
-  fs.mkdirSync(path.dirname(lockPath), { recursive: true });
-  const deadline = Date.now() + 5000;
-  const token = `${process.pid}:${Date.now()}:${crypto.randomBytes(6).toString('hex')}`;
-  let fd: number | null = null;
-  while (fd === null) {
-    try {
-      fd = fs.openSync(lockPath, 'wx', 0o600);
-      fs.writeFileSync(fd, `${token}\n`, 'utf8');
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException)?.code;
-      if (code !== 'EEXIST') throw err;
-      // Only reclaim an aged lockfile (>30s) when the owning PID is provably dead (ESRCH)
-      try {
-        const st = fs.statSync(lockPath);
-        if (Date.now() - st.mtimeMs > 30_000) {
-          const holder = fs.readFileSync(lockPath, 'utf8').trim();
-          const holderPid = Number(holder.split(':', 1)[0]);
-          if (!isPidAlive(holderPid)) {
-            fs.unlinkSync(lockPath);
-            continue;
-          }
-        }
-      } catch {
-        // lock released concurrently; retry
-        continue;
-      }
-      if (Date.now() >= deadline) {
-        throw new Error(`Timed out waiting for lock file ${lockPath}`);
-      }
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 15);
-    }
+  const lockDbPath = path.join(lockDir, `reviews-${key}.sqlite`);
+  if (fs.existsSync(lockDbPath) && fs.lstatSync(lockDbPath).isSymbolicLink()) {
+    throw new Error(`Refusing symlink lock file: ${lockDbPath}`);
   }
+  const touchFd = fs.openSync(lockDbPath, 'a', 0o600);
+  fs.closeSync(touchFd);
   try {
-    return fn();
+    fs.chmodSync(lockDbPath, 0o600);
+  } catch {
+    // ignore on platforms without POSIX chmod
+  }
+
+  // Kernel-enforced SQLite advisory lock (fcntl): atomic across processes,
+  // auto-released by the OS on crash/SIGKILL with zero stale-lock unlink races.
+  const lockDb = new Database(lockDbPath);
+  let inTx = false;
+  try {
+    lockDb.pragma('busy_timeout = 5000');
+    lockDb.exec('BEGIN IMMEDIATE');
+    inTx = true;
+    lockDb.exec('CREATE TABLE IF NOT EXISTS _lock (id INTEGER PRIMARY KEY)');
+    const result = fn();
+    lockDb.exec('COMMIT');
+    inTx = false;
+    return result;
+  } catch (err) {
+    if (inTx) {
+      try {
+        lockDb.exec('ROLLBACK');
+      } catch {
+        // ignore rollback error
+      }
+    }
+    throw err;
   } finally {
     try {
-      fs.closeSync(fd);
+      lockDb.close();
     } catch {
-      // ignore
-    }
-    try {
-      // Only remove lockfile if we still own it
-      if (fs.existsSync(lockPath) && fs.readFileSync(lockPath, 'utf8').trim() === token) {
-        fs.unlinkSync(lockPath);
-      }
-    } catch {
-      // ignore
+      // ignore close error
     }
   }
 }
 
 export function upsertConflictReview(spaceDir: string, record: ConflictReviewRecord): void {
   const reviewsPath = getConflictReviewsPath(spaceDir);
-  const lockPath = `${reviewsPath}.lock`;
-  withFileLock(lockPath, () => {
+  withReviewLock(reviewsPath, () => {
     const existing = loadConflictReviews(spaceDir);
     const byKey = new Map(existing.map((r) => [r.pairKey, r]));
     byKey.set(record.pairKey, record);
