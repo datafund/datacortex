@@ -48,6 +48,9 @@ pulses/*.json
 pulses/*.yaml
 !pulses/.gitkeep
 
+# Node
+node_modules/
+
 # OS
 .DS_Store
 Thumbs.db
